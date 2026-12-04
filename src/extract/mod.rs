@@ -91,7 +91,7 @@ pub struct ExtractOptions {
 
 #[derive(Clone, serde::Serialize)]
 pub struct PartialContent {
-    pub reason: &'static str,
+    pub reason: std::borrow::Cow<'static, str>,
     pub items_found: usize,
     pub items_total: Option<usize>,
 }
@@ -171,6 +171,8 @@ pub enum ContentKind {
     Forum,
     Docs,
     Table,
+    Json,
+    Text,
     Page, // unsure
 }
 
@@ -452,6 +454,10 @@ pub fn extract(
             return Err(ExtractError::Wall(v));
         }
         let (slice, next) = paginate(&text, opts.offset, max_chars);
+        let trimmed_text = text.trim();
+        let is_json = ct.contains("json")
+            || ((trimmed_text.starts_with('{') || trimmed_text.starts_with('['))
+                && serde_json::from_str::<serde_json::Value>(trimmed_text).is_ok());
 
         return Ok(Extracted {
             page: None,
@@ -467,7 +473,11 @@ pub fn extract(
             blocks_shown: 1,
             focus_omitted: false,
             thin: false,
-            content_kind: ContentKind::Page,
+            content_kind: if is_json {
+                ContentKind::Json
+            } else {
+                ContentKind::Text
+            },
             lang: "unknown".to_string(),
 
             lang_source: None,
@@ -476,7 +486,11 @@ pub fn extract(
             pdf_pages: None,
             images: Vec::new(),
             fingerprint: None,
-            via: Some("format:text"),
+            via: Some(if is_json {
+                "format:json"
+            } else {
+                "format:text"
+            }),
             partial: None,
         });
     }
@@ -687,9 +701,12 @@ pub fn extract(
     // When focus is active, short content is intentional (the agent
     // asked for a filtered slice), not a sign of extraction failure.
     let needs_fallback = extracted.thin
-        || (extracted.total_chars < fallback::FALLBACK_MIN_TEXT && opts.focus.is_none());
+        || (opts.focus.is_none()
+            && (extracted.total_chars < fallback::FALLBACK_MIN_TEXT
+                || extracted.blocks_total == 0));
     if needs_fallback
         && let Some(mut fb) = fallback::text_fallback(&html_text, &meta, url, opts, max_chars)
+        && (extracted.thin || fb.total_chars > extracted.total_chars)
     {
         // Comic/gallery pages go thin and fall back here; the
         // scoped Media blocks (the actual content images) must

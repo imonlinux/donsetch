@@ -26,6 +26,13 @@ pub struct Contract {
     pub text_contains: Option<Vec<String>>,
     #[serde(default)]
     pub min_text_chars: Option<usize>,
+    /// The floor on *content* text: visible characters of the body outside
+    /// frame chrome (nav/header/footer/aside). A page whose characters are all
+    /// its navigation, legal lines and footer passes any total-text floor while
+    /// carrying nothing a reader came for — the shape of a client-rendered
+    /// shell and of a mis-served refusal. Set by the generic contract.
+    #[serde(default)]
+    pub min_content_chars: Option<usize>,
     #[serde(default)]
     pub selectors: Option<Vec<SelectorRule>>,
     #[serde(default)]
@@ -58,6 +65,9 @@ const REFUSAL_TITLE_PREFIXES: &[&str] = &[
     "request rejected",
     "request blocked",
     "request unsuccessful",
+    "sorry, you have been blocked",
+    "sorry, you've been blocked",
+    "sorry, you are blocked",
     "you have been blocked",
     "you've been blocked",
     "you are blocked",
@@ -69,6 +79,10 @@ const REFUSAL_TITLE_PREFIXES: &[&str] = &[
     "security check",
     "one more step",
     "checking your browser",
+    "checking you are not a bot",
+    "making sure you're not a bot",
+    "making sure you are not a bot",
+    "verifying you are not a bot",
     "403 forbidden",
     "error 403",
     "429 too many requests",
@@ -158,6 +172,17 @@ const GATE_TEXT: &[&str] = &[
     "you need to enable javascript",
     "trouble accessing",
     "enablejs",
+];
+
+/// The site's own outage apology, standing where the document should be. A page
+/// that says it has nothing is not content, whatever its length.
+const OUTAGE_PHRASES: &[&str] = &[
+    "this page is currently unavailable",
+    "this page is temporarily unavailable",
+    "we're sorry! this page",
+    "this page isn't available",
+    "this page is not available",
+    "the page you requested is unavailable",
 ];
 
 /// Currency names a locale picker prints beside its countries. Word matches
@@ -290,6 +315,11 @@ impl Contract {
             title_contains: None,
             text_contains: None,
             min_text_chars: Some(200),
+            // The total-text floor is not enough: Instagram's profile page and
+            // Target's search page carry a thousand characters of navigation and
+            // legal lines around an empty content area, and pass any floor that
+            // counts them. The content floor is what makes the page honest.
+            min_content_chars: Some(200),
             selectors: None,
             allowed_origins: None,
             refuse_human_asks: true,
@@ -308,8 +338,9 @@ pub fn is_document(headers: &[(String, String)], body: &str) -> bool {
     {
         Some(media) => media.contains("html"),
         None => {
-            let head = body.trim_start().get(..256).unwrap_or(body.trim_start());
-            let head = head.to_ascii_lowercase();
+            let trimmed = body.trim_start();
+            let end = trimmed.floor_char_boundary(trimmed.len().min(256));
+            let head = trimmed[..end].to_ascii_lowercase();
             head.starts_with('<') && !head.starts_with("<?xml") || head.contains("<html")
         }
     }
@@ -350,18 +381,85 @@ pub fn verify_response(
         };
     }
     let mut content = verify(body, final_url, contract);
-    if generic && content.passed && !headers.is_empty() {
+    if generic && !headers.is_empty() {
         let shell = crate::hydrate::assess_html_shell(body, final_url);
-        if shell.is_unhydrated_shell {
-            content.passed = false;
-            content.failures.push(format!(
-                "unhydrated app shell ({})",
-                shell.reason.unwrap_or("hydration deficit")
-            ));
+        if content.passed {
+            if shell.is_unhydrated_shell {
+                content.passed = false;
+                content.failures.push(format!(
+                    "unhydrated app shell ({})",
+                    shell.reason.unwrap_or("hydration deficit")
+                ));
+            }
+        } else if is_complete_small_static_page(body, &content, &shell) {
+            // A small, self-contained static page (e.g. a minimal homepage,
+            // short status notice, or concise documentation stub with real
+            // prose and zero app scripts) is complete content, not a shell or
+            // an incomplete read. Accepting it here avoids a second identity
+            // hop and V8 startup on legitimate short pages.
+            content.passed = true;
+            content.failures.clear();
         }
     }
     content
 }
+
+/// True when a generic-contract failure was *only* the 200-character length
+/// floor on a legitimate small static document (real non-chrome prose, zero
+/// JS app bundles, no empty mount point, no password form, no refusal/gate).
+fn is_complete_small_static_page(
+    body: &str,
+    content: &Content,
+    shell: &crate::hydrate::ShellAssessment,
+) -> bool {
+    if content.failures.is_empty()
+        || !content
+            .failures
+            .iter()
+            .all(|f| f.starts_with("text ") || f.starts_with("content text "))
+    {
+        return false;
+    }
+    if shell.is_unhydrated_shell || shell.app_scripts > 0 || shell.empty_mount_root {
+        return false;
+    }
+    if shell.main_text_chars < 50 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("type=\"password\"") || lower.contains("type=password") {
+        return false;
+    }
+    if crate::classify::REFUSALS
+        .iter()
+        .any(|phrase| lower.contains(*phrase))
+    {
+        return false;
+    }
+    if lower.matches("<script").count() > 2 {
+        return false;
+    }
+    // Require a titled or headed document with genuine multi-word prose rather
+    // than a bare echo or tiny stub (`Brief.`, `Thin.`, `Loading...`).
+    let cleaned = strip_noise(body);
+    let doc = Html::parse_document(&cleaned);
+    let has_title_or_heading =
+        !content.title.trim().is_empty() || doc.select(&SEL_H1).next().is_some();
+    if !has_title_or_heading {
+        return false;
+    }
+    let visible = normalize(&doc.root_element().text().collect::<Vec<_>>().join(" "));
+    let words = visible
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
+        .count();
+    words >= 10
+}
+
+static SEL_TITLE: std::sync::LazyLock<Selector> =
+    std::sync::LazyLock::new(|| Selector::parse("title").expect("title selector"));
+static SEL_H1: std::sync::LazyLock<Selector> =
+    std::sync::LazyLock::new(|| Selector::parse("h1").expect("h1 selector"));
 
 /// Verify a document against a contract.
 pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
@@ -370,7 +468,7 @@ pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
     let cleaned = strip_noise(body);
     let document = Html::parse_document(&cleaned);
     let title = document
-        .select(&Selector::parse("title").expect("title selector"))
+        .select(&SEL_TITLE)
         .next()
         .map(|node| node.text().collect::<String>())
         .unwrap_or_default()
@@ -397,6 +495,15 @@ pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
             failures.push(format!("text {} < {minimum}", text.chars().count()));
         }
     }
+    if let Some(minimum) = contract.min_content_chars {
+        // The content measure walks the parsed tree once, counting only text a
+        // reader came for. It is asked for by contracts that need it (the
+        // generic one), never computed for every verification.
+        let content = crate::hydrate::content_text_chars(&document);
+        if content < minimum {
+            failures.push(format!("content text {content} < {minimum}"));
+        }
+    }
     if contract.refuse_human_asks && text.chars().count() <= HUMAN_ASK_TEXT_MAX {
         let seen = fold_quotes(&format!("{title} {text}").to_lowercase());
         if let Some(phrase) = crate::classify::ASKS_HUMAN
@@ -409,7 +516,7 @@ pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
             // few hundred characters of text (Akamai's "Access Denied" with its
             // reference number): long enough for the minimum, and not the page.
             let heading = document
-                .select(&Selector::parse("h1").expect("h1 selector"))
+                .select(&SEL_H1)
                 .next()
                 .map(|node| node.text().collect::<String>())
                 .unwrap_or_default();
@@ -424,6 +531,20 @@ pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
     // any contract, so the gate check is unconditional.
     if let Some(gate) = gate_page(&title, &text) {
         failures.push(format!("gate page: {gate}"));
+    }
+    // The site's own outage apology standing where the document should be
+    // (Target's search grid answering "We're sorry! This page is currently
+    // unavailable"): an outage served as a 200 is not the content the caller
+    // asked for, and a scripted application that renders it has not succeeded.
+    // Short pages only: an article may quote the sentence.
+    if text.chars().count() <= HUMAN_ASK_TEXT_MAX {
+        let folded = fold_quotes(&text.to_lowercase());
+        if let Some(phrase) = OUTAGE_PHRASES
+            .iter()
+            .find(|phrase| folded.contains(**phrase))
+        {
+            failures.push(format!("outage notice: {phrase:?}"));
+        }
     }
     if let Some(rules) = &contract.selectors {
         for rule in rules {
@@ -726,5 +847,75 @@ mod tests {
         let verified = verify(body, "https://example.com/", &contract);
         assert!(!verified.passed);
         assert!(verified.failures[0].contains("matched 1 < 2"));
+    }
+
+    #[test]
+    fn self_hosted_pow_bot_checks_fail_generic_content_contract() {
+        let go_away = "<html><head><title>Checking you are not a bot</title></head>\
+            <body><h1 id=\"title\">Checking you are not a bot</h1>\
+            <p>Preparing verification. This is taking longer than expected. Your browser is still working.</p>\
+            <p>I'm sorry, JavaScript is required to complete this browser check.</p></body></html>";
+        assert_eq!(refusal_page(go_away), Some("checking you are not a bot"));
+        assert!(
+            !verify(
+                go_away,
+                "https://redlib.r4fo.com/r/nyc/new",
+                &Contract::generic()
+            )
+            .passed
+        );
+
+        let anubis = "<html><head><title>Making sure you\u{2019}re not a bot!</title></head>\
+            <body><h1>Making sure you\u{2019}re not a bot!</h1>\
+            <p>Why am I seeing this? You are seeing this because the administrator of this website has set up Anubis.</p></body></html>";
+        assert_eq!(refusal_page(anubis), Some("making sure you're not a bot"));
+        assert!(!verify(anubis, "https://git.example.org/repo", &Contract::generic()).passed);
+
+        // Substantive article with the same title passes.
+        let article = format!(
+            "<html><head><title>Checking you are not a bot</title></head>\
+            <body><article><h1>Checking you are not a bot</h1><p>{}</p></article></body></html>",
+            "An architectural analysis of proof-of-work gateways for open-source web services. "
+                .repeat(30)
+        );
+        assert_eq!(refusal_page(&article), None);
+        assert!(
+            verify(
+                &article,
+                "https://blog.example.org/pow",
+                &Contract::generic()
+            )
+            .passed
+        );
+    }
+
+    #[test]
+    fn small_complete_static_pages_pass_without_accepting_stubs_or_refusals() {
+        let headers = vec![("content-type".to_string(), "text/html".to_string())];
+        let generic = Contract::generic();
+
+        // A small, self-contained static page (< 200 chars, zero app scripts): real content.
+        let homepage = "<html><head><title>Jane Doe</title></head><body><h1>Jane Doe</h1>\
+            <p>Systems engineer building Rust networking tools and storage engines in Zurich.</p></body></html>";
+        let ok = verify_response(
+            200,
+            &headers,
+            homepage,
+            "https://janedoe.example/",
+            &generic,
+            true,
+        );
+        assert!(ok.passed, "{:?}", ok.failures);
+
+        // Negative cases: tiny stub, bare echo without title/h1, refusal, and password wall must fail.
+        for bad in [
+            "<html><head><title>Short</title></head><body><p>Brief.</p></body></html>",
+            "<html><body><p>Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/156.0.0.0 Safari/537.36</p></body></html>",
+            "<html><head><title>Notice</title></head><body><h1>Blocked</h1><p>Your request has been refused: access denied by edge security policy.</p></body></html>",
+            "<html><head><title>Sign in</title></head><body><h1>Sign in to continue</h1><p>Enter your account credentials below to view this private page.</p><input type=\"password\"></body></html>",
+        ] {
+            let res = verify_response(200, &headers, bad, "https://example.test/", &generic, true);
+            assert!(!res.passed, "should not pass: {bad}");
+        }
     }
 }

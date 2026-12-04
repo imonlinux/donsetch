@@ -75,7 +75,7 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
             _ => {}
         }
     }
-    let args_ref: &[String] = if cmd == "screenshot" {
+    let args_ref: &[String] = if matches!(cmd, "screenshot" | "search" | "fetch") {
         let mut clean: Vec<String> = Vec::with_capacity(args.len());
         let mut skip = false;
         for (i, a) in args.iter().enumerate() {
@@ -87,6 +87,11 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
                 skip = true;
                 out_seen = true;
                 out_path = args.get(i + 1).cloned();
+                continue;
+            }
+            if let Some(p) = a.strip_prefix("--out=") {
+                out_seen = true;
+                out_path = (!p.is_empty()).then(|| p.to_string());
                 continue;
             }
             clean.push(a.clone());
@@ -122,6 +127,7 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
             // A CLI invocation exits after this call; S-handles cannot be
             // resolved by the next process. Emit reusable URLs instead (#374).
             d.search_handles = false;
+            d.background_harvest = false;
             Arc::new(d)
         }
         Err(e) => {
@@ -131,7 +137,14 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
     };
 
     // Build the JSON args from parsed matches.
-    let base_args = spec::matches_to_json(tool, &matches);
+    let mut base_args = spec::matches_to_json(tool, &matches);
+    if cmd == "search"
+        && out_seen
+        && base_args.get("intent").and_then(Value::as_str) == Some("image")
+        && let Some(obj) = base_args.as_object_mut()
+    {
+        obj.insert("contact_sheet".into(), json!(true));
+    }
 
     if tool.cli_cmd == "fetch" {
         let urls: Vec<String> = matches
@@ -175,9 +188,10 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
     // CLI-only: `screenshot --out PATH` writes the PNG alongside the
     // receipt. Failures stay honest: stderr + a real exit code, never
     // a silent no-save.
-    if cmd == "screenshot" && out_seen {
+    if matches!(cmd, "screenshot" | "search" | "fetch") && out_seen {
         let Some(path) = out_path else {
-            crate::diag!("[screenshot] error: --out given without a path; nothing saved");
+            crate::diag!("[{cmd}] error: --out given without a path; nothing saved");
+            daemon.shutdown().await;
             return EXIT_PERMANENT;
         };
         let img = result
@@ -196,19 +210,28 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
                     .and_then(|b| b.get("data").and_then(|d| d.as_str()))
             });
         let Some(data) = img else {
-            crate::diag!("[screenshot] error: capture returned no image to save");
+            if cmd == "search" && base_args.get("intent").and_then(Value::as_str) != Some("image") {
+                crate::diag!(
+                    "[search] error: --out saves an image contact sheet and requires --intent image"
+                );
+            } else {
+                crate::diag!("[{cmd}] error: response returned no image to save");
+            }
+            daemon.shutdown().await;
             return EXIT_PERMANENT;
         };
         let Ok(bytes) = BASE64_STANDARD
             .decode(data)
-            .map_err(|er| crate::diag!("[screenshot] error: bad image payload: {er}"))
+            .map_err(|er| crate::diag!("[{cmd}] error: bad image payload: {er}"))
         else {
+            daemon.shutdown().await;
             return EXIT_PERMANENT;
         };
         match std::fs::write(&path, &bytes) {
-            Ok(()) => crate::diag!("[screenshot] saved {} bytes to {}", bytes.len(), path),
+            Ok(()) => crate::diag!("[{cmd}] saved {} bytes to {}", bytes.len(), path),
             Err(er) => {
-                crate::diag!("[screenshot] error: could not write {path}: {er}");
+                crate::diag!("[{cmd}] error: could not write {path}: {er}");
+                daemon.shutdown().await;
                 return EXIT_PERMANENT;
             }
         }
@@ -276,7 +299,7 @@ async fn run_bulk_fetch(
                     out.push(render_json_envelope(v, &urls[i]));
                 }
                 Err((code, msg)) => {
-                    rank(*code as u8, &mut worst);
+                    rank(EXIT_PERMANENT, &mut worst);
                     out.push(json!({
                         "ok": false,
                         "url": urls[i],
@@ -492,6 +515,22 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
         .unwrap_or_default();
     match cmd {
         "fetch" => {
+            if sc.get("read_status").and_then(|v| v.as_str()) == Some("image") {
+                let mime = sc
+                    .get("mime_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("image");
+                let bytes = sc.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut parts = vec![mime.to_string()];
+                if let (Some(w), Some(h)) = (
+                    sc.get("width").and_then(|v| v.as_u64()),
+                    sc.get("height").and_then(|v| v.as_u64()),
+                ) {
+                    parts.push(format!("{w}x{h}"));
+                }
+                parts.push(format!("{bytes} bytes"));
+                return format!("[{cmd}] ok · {}", parts.join(" · "));
+            }
             let tokens_est = pick(&sc, &dbg, "tokens_est")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
@@ -539,6 +578,15 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
                 format!("{:.1}s", ms as f64 / 1000.0),
                 format!("provider {provider}"),
             ];
+            if sc.get("intent").and_then(|v| v.as_str()) == Some("image")
+                && let (Some(tiles), Some(attempted)) = (
+                    sc.get("sheet_tiles").and_then(|v| v.as_u64()),
+                    sc.get("sheet_attempted").and_then(|v| v.as_u64()),
+                )
+                && attempted > 0
+            {
+                parts.push(format!("sheet {tiles}/{attempted}"));
+            }
             // Surface retrieval state in plain mode: the sources that did not
             // answer, and what they said. `ok` and `thin` answered; an
             // `off-query` answer is named too, because a 200 full of unrelated
@@ -766,6 +814,10 @@ pub fn print_top_help() {
     cli::print_section("Quick Start");
     for (cmd_ex, note) in [
         (
+            "donsetch setup",
+            "# connect your AI agent (interactive setup UI)",
+        ),
+        (
             "donsetch search \"rust async\" --intent code",
             "# ranked web sources",
         ),
@@ -815,8 +867,16 @@ pub fn print_top_help() {
     cli::print_section("Configuration & Upkeep");
     let mgmt: &[(&str, &str)] = &[
         (
+            "settings",
+            "Interactive Control Center TUI & editor (`settings [tab]`: browser, search, keys, proxies, rules)",
+        ),
+        (
+            "setup",
+            "Connect AI agents safely (interactive UI, connect, remove, status, snippet, test)",
+        ),
+        (
             "mcp",
-            "Start MCP server on stdio (--supervised) or HTTP (--http)",
+            "Start the MCP server daemon (stdio, --supervised, or --http)",
         ),
         (
             "config",
@@ -837,6 +897,10 @@ pub fn print_top_help() {
         (
             "adapters",
             "Inspect built-in URL rewrite adapters and user plugins",
+        ),
+        (
+            "browser",
+            "Tier 2: owned browser for walled pages (manage, status, on, off, harvest, install, warm, reset)",
         ),
         (
             "stop",

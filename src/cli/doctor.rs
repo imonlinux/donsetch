@@ -112,6 +112,7 @@ fn render_checks(checks: &[(String, String, String, String)]) {
                 "Installation",
                 "Chrome/Chromium",
                 "Browser launch",
+                "Browser tier (tier 2)",
                 "Auth profile",
                 "ONNX Runtime",
                 "PDFium",
@@ -132,6 +133,7 @@ fn render_checks(checks: &[(String, String, String, String)]) {
                 "Captive portal",
                 "Bright Data SERP",
                 "Bypass unlocker",
+                "SearXNG",
                 "Search plugins",
                 "Search health",
             ],
@@ -421,6 +423,8 @@ pub async fn run(args: &[String]) {
     // Browser availability means a real launch and selftest, including in
     // default mode. Deep adds network/provider probes.
     report!("Browser launch", check_browser_launch().await);
+    // Tier 2: the browser that renders a page the local engine cannot read.
+    report!("Browser tier (tier 2)", check_browser_tier());
     if deep {
         // Captive portal: generate_204 must stay 204. A hotel/airport
         // login page answering 200/302 is the classic "TLS works but
@@ -458,6 +462,9 @@ pub async fn run(args: &[String]) {
     // adds a free account-zone check (no target request).
     report!("Bright Data SERP", check_brightdata(deep));
     report!("Bypass unlocker", check_bypass(deep));
+
+    // 15.4 Direct SearXNG / SearXNG-compatible (Degoog) search endpoint (#476).
+    report!("SearXNG", check_searxng(deep).await);
 
     // 15.5 BYOK plugins (user-registered executable adapters).
     report!("Search plugins", check_plugins());
@@ -1036,7 +1043,8 @@ async fn check_tls(fetcher: &Fetcher) -> CheckResult {
 
 async fn check_chrome() -> CheckResult {
     if let Some(cdp_url) = crate::browser::configured_cdp_url() {
-        return CheckResult::Pass(format!("external CDP configured ({cdp_url})"));
+        let masked = crate::config::mask_url_credentials(&cdp_url);
+        return CheckResult::Pass(format!("external CDP configured ({masked})"));
     }
     let result = tokio::task::spawn_blocking(crate::browser::resolve_browser).await;
     match result {
@@ -1315,6 +1323,37 @@ fn probe_writable(dir: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
+/// Tier 2: is there a browser to render a walled page, and is it allowed?
+/// A missing driver is not a failure — the local engine is then the whole
+/// system — so it reports a warning that says exactly that.
+fn check_browser_tier() -> CheckResult {
+    let cfg = &crate::config::cfg().browser;
+    if cfg.tier == crate::config::BrowserTier::Off {
+        return CheckResult::Pass("off: the local engine is the whole system".into());
+    }
+    match crate::fetch::browser::tier() {
+        Some(tier) => {
+            let version = tier.version().unwrap_or_else(|| "version unknown".into());
+            let lanes: Vec<String> = (0..tier.lanes())
+                .map(|id| match tier.lane_warmth(id) {
+                    crate::fetch::browser::LaneWarmth::Warm => format!("lane{id} warm"),
+                    crate::fetch::browser::LaneWarmth::Idle => format!("lane{id} idle"),
+                    crate::fetch::browser::LaneWarmth::Cold => format!("lane{id} cold"),
+                })
+                .collect();
+            CheckResult::Pass(format!(
+                "{version} · {} · {} lane(s) {}",
+                tier.binary().display(),
+                tier.lanes(),
+                lanes.join(", ")
+            ))
+        }
+        None => CheckResult::Warn(
+            "bladebro not installed yet — auto-installs on first walled fetch, or run `donsetch browser install`".into(),
+        ),
+    }
+}
+
 fn check_cache_dir() -> CheckResult {
     let dir = paths::cache_dir();
 
@@ -1529,6 +1568,33 @@ fn check_state_store() -> CheckResult {
     let state = crate::state::GhostState::load();
     let domains = state.profiles.len();
     CheckResult::Pass(format!("{domains} domains known"))
+}
+
+/// Direct SearXNG / Degoog HTTP search config (#476). Default mode reports
+/// configuration without hitting the network; `--deep` probes `?format=json`.
+async fn check_searxng(deep: bool) -> CheckResult {
+    let Some(url) = crate::search::byok::searxng::configured_url() else {
+        return CheckResult::Pass(
+            "not configured (optional: set `[search] searxng_url` or `DONSETCH_SEARCH__SEARXNG_URL`)"
+                .to_string(),
+        );
+    };
+    let masked = crate::config::mask_url_credentials(&url);
+    if !deep {
+        return CheckResult::Pass(format!(
+            "configured ({masked}); run `doctor --deep` to probe"
+        ));
+    }
+    match crate::search::byok::searxng::probe(&url).await {
+        Ok(n) if n > 0 => CheckResult::Pass(format!("reachable at {masked} ({n} result(s))")),
+        Ok(_) => CheckResult::Warn(format!(
+            "reachable at {masked}, but probe query returned 0 results (check upstream engines in SearXNG)"
+        )),
+        Err(err) => CheckResult::Fail(
+            format!("{masked}: {err}"),
+            "Verify search.searxng_url is reachable from DonSeTch and has `json` enabled under `search.formats` in SearXNG settings.yml (or SearXNG-compatible API enabled in Degoog).".into(),
+        ),
+    }
 }
 
 /// BYOK plugins: registration state only. Never probes the
@@ -2222,85 +2288,79 @@ fn print_json_summary(
 }
 
 /// Detect installed MCP clients and print ready-to-paste
-/// registration blocks. Clients manage their own process model,
-/// so the block is the stdio form; donsetch's own supervisor
-/// (--supervised) is the recommended argv for every client.
+/// registration blocks plus one-command auto-setup guidance.
 fn print_mcp_section() {
+    use crate::cli::mcp_setup::harnesses::{self, CommandStyle, EnvPaths, HarnessId, Scope};
+
     println!();
     println!("  {}", cli::bold("MCP client registration"));
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "donsetch".to_string());
-    let npm_install =
-        exe.contains("node_modules/donsetch/") || exe.contains("node_modules\\donsetch\\");
-    let command = &exe;
-    let found = detect_mcp_clients();
-    if found.is_empty() {
-        cli::check_dim("MCP clients", "none detected; generic stdio block below");
-    } else {
-        for (client, path) in &found {
+    let env = EnvPaths::detect();
+    let statuses = harnesses::inspect_all(&env, Scope::Global);
+    let cmd = harnesses::resolve_mcp_command(&CommandStyle::Absolute);
+    let npm_install = cmd.program.contains("node_modules/donsetch/")
+        || cmd.program.contains("node_modules\\donsetch\\");
+
+    let mut any_found = false;
+    for st in &statuses {
+        if st.connected {
+            any_found = true;
             cli::check_pass(
-                &format!("{client} (detected)"),
-                &format!("config at {}", path.display()),
+                &format!("{} (connected)", st.name),
+                &format!("config at {}", st.config_path.display()),
+            );
+        } else if st.detected {
+            any_found = true;
+            cli::check_dim(
+                &format!("{} (detected)", st.name),
+                &format!(
+                    "not connected yet — run `donsetch setup connect {}`",
+                    st.slug
+                ),
             );
         }
     }
+    if !any_found {
+        cli::check_dim(
+            "MCP clients",
+            "none auto-detected — run `donsetch setup` to set up any agent interactively",
+        );
+    }
+    println!();
+    println!(
+        "      {} Run {} for interactive agent setup (Hermes, OpenCode, Oh My Pi, Pi, Claude, Codex).",
+        cli::cyan("Tip:"),
+        cli::bold("donsetch setup")
+    );
     let generic = format!(
         "{{\"mcpServers\": {{\"donsetch\": {{\"command\": {}, \
          \"args\": [\"mcp\", \"--supervised\"]}}}}}}",
-        json_escape(command)
+        json_escape(&cmd.program)
     );
-    println!("      Add to an MCP client (Claude Desktop, OpenCode, .mcp.json):");
+    println!("      Standard JSON (Claude Desktop, Claude Code, Oh My Pi, Cursor, .mcp.json):");
     println!("      {generic}");
-    println!("      Hermes (~/.hermes/config.yaml):");
-    println!("        mcp_servers:");
-    println!("          donsetch:");
-    println!("            command: {command}");
-    println!("            args: [\"mcp\", \"--supervised\"]");
-    println!("            transport: stdio");
-    if npm_install {
-        println!("      For npm installs, use `npx donsetch` if `donsetch` is not on PATH.");
+    println!("      OpenCode (~/.config/opencode/opencode.json):");
+    for line in harnesses::manual_snippet(HarnessId::OpenCode, &cmd, None).lines() {
+        println!("        {line}");
     }
-    println!("      Supervised mode restarts donsetch if it is ever killed,",);
-    println!("      which is why the blocks above prefer it.");
+    println!("      Hermes (~/.hermes/config.yaml):");
+    for line in harnesses::manual_snippet(HarnessId::Hermes, &cmd, None).lines() {
+        println!("        {line}");
+    }
+    println!("      Codex CLI & Desktop (~/.codex/config.toml):");
+    for line in harnesses::manual_snippet(HarnessId::Codex, &cmd, None).lines() {
+        println!("        {line}");
+    }
+    if npm_install {
+        println!(
+            "      Without a global PATH entry, use `donsetch setup --npx` or `npx -y donsetch mcp --supervised`."
+        );
+    }
+    println!("      Supervised mode restarts donsetch if it is ever killed,");
+    println!("      which is why the configs above prefer it.");
 }
 
 fn json_escape(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-/// Known MCP client config locations. Only these small fixed files
-/// are probed: detection is cheap and never scans the filesystem.
-fn detect_mcp_clients() -> Vec<(String, std::path::PathBuf)> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from);
-    let mut out = Vec::new();
-    let mut add = |id: &str, p: std::path::PathBuf| {
-        if p.exists() {
-            out.push((id.to_string(), p));
-        }
-    };
-    if let Some(h) = &home {
-        add(
-            "Claude Desktop (macOS)",
-            h.join("Library/Application Support/Claude/claude_desktop_config.json"),
-        );
-        add(
-            "Claude Desktop (Windows)",
-            h.join("AppData/Roaming/Claude/claude_desktop_config.json"),
-        );
-        add("OpenCode", h.join(".config/opencode/opencode.json"));
-        add("OpenCode", h.join(".config/opencode/opencode.jsonc"));
-        add("Hermes", h.join(".hermes/config.yaml"));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        add(".mcp.json", cwd.join(".mcp.json"));
-        if let Some(h) = &home {
-            add(".mcp.json (home)", h.join(".mcp.json"));
-        }
-    }
-    out
 }
 
 /// Apply safe, reversible repairs for the mechanical failure

@@ -16,16 +16,31 @@
 
 ```bash
 npm install -g donsetch
-donsetch doctor
+donsetch mcp
 ```
 
-The first `donsetch` command downloads a SHA256-verified release binary. There are no install scripts to approve, including with npm, pnpm, or bun. No Rust build tools needed. Linux, macOS, and Windows are supported; [the setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md) lists platform requirements and OCR availability.
+The first `donsetch` command downloads a SHA256-verified release binary and opens the interactive MCP setup UI. There are no install scripts to approve, including with npm, pnpm, or bun. No Rust build tools needed. Linux, macOS, and Windows are supported; [the setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md) lists platform requirements and OCR availability.
 
-For Pi, run `pi install npm:donsetch`; the extension prepares the binary when the session starts. A read-only global package uses your user cache automatically. Windows releases include the Visual C++ runtime beside the binary; no administrator runtime setup is required.
+| Platform / Agent | Install or connect |
+|---|---|
+| **Interactive MCP Setup** *(all supported agents)* | `donsetch mcp` |
+| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch mcp connect hermes` |
+| **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch mcp connect opencode` |
+| **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch mcp connect omp` |
+| **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch mcp connect pi`)* |
+| **Claude Code / Desktop** | `donsetch mcp connect claude-code` / `claude-desktop` |
+| **Codex (CLI & Desktop)** *(`~/.codex/config.toml`)* | `donsetch mcp connect codex` |
+| **DeepSeek Harness** *(native plugin)* | `dsh plugin --profile web add github:dondai44423/donsetch-dsh` |
+| **Homebrew** *(macOS / Linux)* | `brew tap dondai44423/donsetch && brew install donsetch` |
+| **Docker** *(GHCR, amd64/arm64)* | `docker run -i --rm --init ghcr.io/dondai44423/donsetch:latest` |
+
+A read-only global package uses your user cache automatically. Windows releases include the Visual C++ runtime beside the binary; no administrator runtime setup is required.
 
 ## Connect your agent
 
-Add this to your MCP client's server configuration, then restart the client:
+Run **`donsetch mcp`** in your terminal to pick your AI agent interactively, or run **`donsetch mcp connect <agent>`** (`hermes`, `opencode`, `omp`, `pi`, `claude-code`, `claude-desktop`, `codex`, `cursor`, `all`). Run `donsetch mcp test` to verify the live MCP handshake.
+
+For manual setup in any MCP client, run `donsetch mcp snippet [agent]` or add this to your client's config (Claude Code, Claude Desktop, Oh My Pi, Cursor, `.mcp.json`):
 
 ```json
 {
@@ -38,7 +53,7 @@ Add this to your MCP client's server configuration, then restart the client:
 }
 ```
 
-`donsetch doctor --mcp` prints absolute-path registration examples. The stdio supervisor restarts the daemon after a crash. HTTP transport is available with `donsetch mcp --http --port 8765` on supported builds.
+For **Hermes** (`~/.hermes/config.yaml`), **OpenCode** (`opencode.json`), **Codex** (`~/.codex/config.toml`), or **HTTP transport** (`donsetch mcp --http --port 8765`), run `donsetch mcp snippet` or see the [setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md#connect-your-agent-mcp-over-stdio).
 
 ## Four tools
 
@@ -53,6 +68,8 @@ Add this to your MCP client's server configuration, then restart the client:
 
 Choose `must_contain` for phrase checks, `focus` for relevant passages, or `toc` then `section` for one part of a long page. These views work on PDFs too. Login gates, bot walls, and incomplete sources remain explicit outcomes.
 
+> **What to expect from keyless local search:** Public search engines rate-limit aggressively, so individual engines will periodically go into cooldown or fail after use and need time to recover. Don't expect every engine to stay healthy all the time—DonSeTch routes around cooled-down engines and still produces usable results most of the time, enough for nearly all everyday work. Heavy, sustained research sessions can put every local engine into cooldown at once; for that workload, add a [search provider / self-hosted SearXNG](https://github.com/dondai44423/donsetch#optional-keys) or a proxy pool in `donsetch settings`.
+
 **DonSeTch vs. paid Firecrawl Cloud:** in my agent-run field test, DonSeTch came out ahead on fetching and focused crawling—faster reads, better topic selection, and much smaller responses with handles to read more. Firecrawl had better search relevance. I chose cloud after internal self-hosted testing favored DonSeTch; those earlier runs aren't published. [Full results, specific issues, environment and settings](https://github.com/dondai44423/donsetch/blob/master/docs/firecrawl-comparison.md).
 
 ## Use the terminal
@@ -62,6 +79,8 @@ donsetch search "rust async cancellation" --intent code
 donsetch fetch https://docs.python.org/3/library/asyncio-task.html --focus "cancel a task"
 donsetch crawl https://docs.python.org/3/ --mode map --topic asyncio
 donsetch screenshot https://example.com --out page.png
+donsetch settings                                  # Interactive Control Center TUI (keys, proxies, rules, presets)
+donsetch settings preset slow-network              # Sequential search + 15s timeout for slow links
 ```
 
 CLI and MCP share the same engine. All four tool schemas fit in about 2,000 tokens.

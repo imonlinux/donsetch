@@ -6,10 +6,10 @@ Install DonSeTch, connect an agent, and configure the local process. [Back to th
 
 ```bash
 npm install -g donsetch
-donsetch doctor
+donsetch setup
 ```
 
-The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch doctor` above) downloads the matching release asset and verifies its SHA256. The tools run in the Rust binary. Pi prepares the same binary at session start.
+The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch setup` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries), verifies its SHA256, and opens the interactive agent setup UI. The tools run in the Rust binary. Pi prepares the same bundle at session start.
 
 The binary normally lives inside the package. If a system-wide package is read-only, it uses a versioned directory under your user cache instead (`donsetch/npm/<version>/<platform>`). `DONSETCH_CACHE_DIR` relocates that cache; `DONSETCH_BINARY` selects an existing executable for both CLI and Pi. No sudo is needed for the first-run download.
 
@@ -42,9 +42,46 @@ dsh plugin --profile web add github:dondai44423/donsetch-dsh
 
 Homebrew and the [dsh plugin](https://github.com/dondai44423/donsetch-dsh) track published releases.
 
-## MCP over stdio
+## Connect your agent (MCP over stdio)
 
-Add a server entry to your client's MCP configuration:
+### Automatic setup (interactive or one command)
+
+Run `donsetch setup` in a terminal to open the interactive setup UI, or run a single command:
+
+```bash
+donsetch setup connect hermes          # Hermes Agent (~/.hermes/config.yaml)
+donsetch setup connect opencode        # OpenCode (~/.config/opencode/opencode.json[c])
+donsetch setup connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
+donsetch setup connect pi              # Pi (native extension: pi install npm:donsetch)
+donsetch setup connect claude-code     # Claude Code CLI (~/.claude.json)
+donsetch setup connect claude-desktop  # Claude Desktop app (macOS, Linux, Windows incl. MSIX)
+donsetch setup connect codex           # Codex CLI & Desktop app (~/.codex/config.toml)
+donsetch setup connect cursor          # Cursor (~/.cursor/mcp.json)
+donsetch setup connect mcp-json        # Workspace ./.mcp.json
+donsetch setup connect all             # Every detected agent on this machine
+```
+
+Safety guarantees across every harness:
+
+- **Confirm every write in the UI:** `Enter` opens a confirmation modal naming the config path, whether `donsetch` is being added or replaced, and the exact entry to write (`Space` does nothing; `y` confirms, `n`/`Esc` cancels). `a` lists every file in one batch prompt, and `x`/`d`/`Delete` confirms before removing.
+- **Protect customized entries:** identical entries are a no-op (no prompt, no write). When an existing `donsetch` entry differs (for example custom `env` like `DONSETCH_CACHE_DIR`, extra `args`, a different binary path, or Codex `[mcp_servers.donsetch.env]`), the UI shows the old/new entries and names everything that would be lost, while non-interactive `donsetch setup connect` leaves the file untouched, prints the diff, and exits non-zero unless `--replace` (or `--force`) is passed.
+- **Automatic per-session backups:** before the first write to any existing config file, DonSeTch copies it to `<name>.donsetch-backup-<timestamp>` next to the original (preserving `0600` permissions on sensitive configs and keeping dotfiles symlinks intact) and prints the backup path. YAML (Hermes) and TOML (Codex) preserve comments in place; JSON/JSONC files are re-serialized with pretty-printing and warn when JSONC comments exist (the backup keeps the original file verbatim).
+- **Clean separation from `donsetch mcp`:** `donsetch mcp` always starts the MCP server (printing a one-line stderr hint pointing to `donsetch setup` when run in a terminal). Legacy `donsetch mcp connect|remove|status|snippet|test|setup` commands remain as working aliases with a stderr deprecation notice.
+
+| Command | Purpose |
+|---|---|
+| `donsetch setup [--project]` | Open interactive Crimson-Noir setup TUI (every write confirms first) |
+| `donsetch setup connect <agent\|all> [--replace] [--project] [--npx] [--dry-run] [--json]` | Configure one harness (or `all` detected); refuses differing entries without `--replace`/`--force` |
+| `donsetch setup remove <agent> [--project] [--dry-run] [--json]` | Remove DonSeTch cleanly from that harness (backs up original first) |
+| `donsetch setup status [--project] [--json]` | Inspect detected and connected harnesses |
+| `donsetch setup snippet [agent] [--http]` | Print manual copy-paste config with your exact binary path |
+| `donsetch setup test [--json]` | Run a live JSON-RPC `initialize` + `tools/list` handshake self-test |
+
+The same interactive wizard is also available inside `donsetch settings` → **Server** → **Connect AI Agents** (`donsetch settings server`).
+
+### Manual setup (any MCP client)
+
+Standard MCP JSON (Claude Code, Claude Desktop, Oh My Pi, Cursor, VS Code, Windsurf, `.mcp.json`):
 
 ```json
 {
@@ -57,15 +94,39 @@ Add a server entry to your client's MCP configuration:
 }
 ```
 
-Restart the client after editing its configuration. The supervised daemon restarts after a crash. Clients differ in their config format and location; run:
+Hermes Agent (`~/.hermes/config.yaml` — honors `$HERMES_HOME`):
 
-```bash
-donsetch doctor --mcp
+```yaml
+mcp_servers:
+  donsetch:
+    command: "donsetch"
+    args: ["mcp", "--supervised"]
 ```
 
-This prints absolute-path registration examples. Use an absolute binary path if a desktop client cannot find the command on its own `PATH`.
+OpenCode (`~/.config/opencode/opencode.json` — v2 uses `mcp.servers.donsetch`, v1 uses `mcp.donsetch`; `donsetch setup connect opencode` detects the right layout automatically):
 
-Without a global install, an npm launcher entry can use `"command": "npx"` and `"args": ["-y", "donsetch", "mcp", "--supervised"]`.
+```json
+{
+  "mcp": {
+    "servers": {
+      "donsetch": {
+        "type": "local",
+        "command": ["donsetch", "mcp", "--supervised"]
+      }
+    }
+  }
+}
+```
+
+Codex CLI & Desktop App (`~/.codex/config.toml` — honors `$CODEX_HOME`):
+
+```toml
+[mcp_servers.donsetch]
+command = "donsetch"
+args = ["mcp", "--supervised"]
+```
+
+Restart the client after editing its configuration. The supervised daemon (`--supervised`) restarts after a crash. `donsetch mcp` always starts the MCP server directly (use `--stdio` if you want to override `[transport] kind = "http"` in `donsetch.toml`). Without a global install, an npm launcher entry can use `"command": "npx"` and `"args": ["-y", "donsetch", "mcp", "--supervised"]` (or pass `--npx` to `donsetch setup connect`).
 
 ## HTTP transport
 
@@ -86,7 +147,11 @@ Browser-origin requests are restricted. `DONSETCH_HTTP_CORS` enables CORS mode a
 
 ## Browser for screenshots
 
-Fetch, search, and crawl need no browser. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
+Fetch, search, and crawl work with no browser installed. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
+
+Fetch's tier 2 is bundled automatically: every release archive, npm install, and Docker image ships the native [Bladebro](https://github.com/dondai44423/bladebro) companion beside `donsetch` (and `donsetch update` keeps it synced across upgrades; if missing after a source build or older self-update, it auto-downloads with SHA-256 verification on first tier-2 need, or on demand via `donsetch browser install`). Point `[browser] bladebro_path` to override it, set `DONSETCH_NO_AUTO_BLADEBRO=1` to skip auto-downloads, or run `donsetch browser off` to keep the local engine as the whole system.
+
+Manage tier-2 lanes, Bladebro updates, and learned per-host state (cookies, replay contracts, cached renders) interactively via **`donsetch browser manage`** (or **`donsetch settings browser`**). From scripts, use `donsetch browser reset [host]` with `--contracts` (clear stale replay contracts only), `--keep-cookies` (reset host renders/contracts while keeping cookies), or `--yes` (full reset without an interactive TTY prompt).
 
 DonSeTch checks normal install locations, Playwright browser caches, and `PATH`. It does not download a browser. To choose one:
 
@@ -140,6 +205,9 @@ For example, `DONSETCH_FETCH__PDF_MAX_MB=25` overrides `fetch.pdf_max_mb`. Unkno
 
 | Command | Purpose |
 |---|---|
+| `donsetch settings [tab]` | Interactive Control Center TUI for every setting plus live operational controls (Browser lanes & learned-host resets, Search health reset, Fetch page-cache clear, Proxy pool & health reset, BYOK keys/plugins, MCP setup, rules, presets); jump straight to a tab with `donsetch settings browser` / `--tab <tab>` |
+| `donsetch settings set <section.key> <val>` | Validate and persist one setting to `donsetch.toml` (`get`, `reset`, `list`, `preset`, `path` also supported) |
+| `donsetch browser manage` | Jump straight to the interactive Browser tab (warm/stop lanes, install Bladebro, inspect & selectively reset learned hosts) |
 | `donsetch config show` | Current values and their origin |
 | `donsetch config show --markdown` | Full settings reference |
 | `donsetch config show --legacy` | Old environment names and their replacements |
@@ -151,7 +219,19 @@ For host policies, use [local rules](rules.md). For egress configuration, use th
 
 ## Docker
 
-From a checkout:
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry on each release:
+
+```bash
+# Stdio process for an MCP client.
+docker run -i --rm --init ghcr.io/dondai44423/donsetch:latest
+
+# Or start the streamable HTTP service.
+docker run -d -p 127.0.0.1:8765:8765 \
+  -e DONSETCH_TRANSPORT=http -e DONSETCH_HTTP_HOST=0.0.0.0 \
+  ghcr.io/dondai44423/donsetch:latest
+```
+
+To build locally from a checkout instead:
 
 ```bash
 docker build -t donsetch-mcp .
@@ -163,7 +243,7 @@ docker run -i --rm donsetch-mcp donsetch mcp --supervised
 docker compose --profile http up -d donsetch-http
 ```
 
-The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persists the cache in a volume, and gives in-flight work a 45-second shutdown grace period. The image runs as a non-root user. Set the `INSTALL_CHROME=true` build argument if screenshots need Chrome inside the container.
+The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persists the cache in a volume, and gives in-flight work a 45-second shutdown grace period. The image runs as a non-root user, includes a transport-aware healthcheck (`DONSETCH_TRANSPORT=http` probes the local HTTP port), and accepts `DONSETCH_SEARCH__SEARXNG_URL` (for an existing SearXNG/Degoog container) and `DONSETCH_BROWSER__CDP_URL` (for an external Chromium CDP container). Set the `INSTALL_CHROME=true` build argument if screenshots need Chrome inside the container.
 
 ## Build from source
 

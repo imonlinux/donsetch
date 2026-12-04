@@ -12,12 +12,15 @@
 
 pub mod adapters;
 pub mod args;
+pub mod browser;
 pub mod doctor;
 pub mod download;
 pub mod keys;
+pub mod mcp_setup;
 pub mod proxy;
 pub mod rollback;
 pub mod rules;
+pub mod settings;
 pub mod status;
 pub mod stop;
 pub mod tool;

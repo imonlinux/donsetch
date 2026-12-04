@@ -33,6 +33,10 @@ pub enum Verdict {
     Paywall,
     /// 404 or content-less page dressed as success.
     SoftNotFound,
+    /// Upstream 5xx server error (transient origin/gateway failure, not a bot wall).
+    ServerError,
+    /// 2xx response with no body or extractable content (e.g. 204 No Content, 0-byte 200).
+    Empty,
 }
 
 /// An already-classified wall with an active human-only widget. Ordinary
@@ -58,10 +62,14 @@ pub fn browser_recovery(
     body: &[u8],
     verdict: Verdict,
 ) -> bool {
-    if matches!(status, 401 | 402 | 404 | 410)
+    if matches!(status, 204 | 205 | 401 | 402 | 404 | 410)
         || matches!(
             verdict,
-            Verdict::AuthWall | Verdict::Paywall | Verdict::SoftNotFound
+            Verdict::AuthWall
+                | Verdict::Paywall
+                | Verdict::SoftNotFound
+                | Verdict::ServerError
+                | Verdict::Empty
         )
     {
         return false;
@@ -322,15 +330,33 @@ pub fn detect(status: u16, headers: &[(String, String)], body: &[u8]) -> Verdict
     let text = String::from_utf8_lossy(scan).to_lowercase();
 
     match status {
+        204 | 205 => return Verdict::Empty,
         401 | 402 => return Verdict::AuthWall,
         404 | 410 => return Verdict::SoftNotFound,
-        403 | 429 | 503 => {
+        403 | 429 => {
             return classify_wall(&text, headers, is_cf, status, true);
         }
+        503 => {
+            let v = classify_wall(&text, headers, is_cf, status, true);
+            // A 503 with explicit vendor/challenge markers stays a bot challenge;
+            // a plain origin 503 with no wall markers is a transient server error.
+            return match v {
+                Verdict::Challenge(_) => v,
+                _ => Verdict::ServerError,
+            };
+        }
+        500..=599 => return Verdict::ServerError,
         _ => {}
     }
 
     if (200..300).contains(&status) {
+        if !cf_mitigated
+            && header(headers, "x-amzn-waf-action").is_none()
+            && header(headers, "sg-captcha").is_none()
+            && body.iter().all(|b| b.is_ascii_whitespace())
+        {
+            return Verdict::Empty;
+        }
         // Binary bodies (PDFs, images, archives) never carry HTML
         // challenge markers : marker-scanning their lossy-decoded
         // bytes is how an arXiv PDF behind Cloudflare ("attention
@@ -451,28 +477,50 @@ pub fn content_gate(body: &[u8]) -> Option<Verdict> {
     {
         return None;
     }
+    static SEL_TITLE: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("title").expect("title"));
+    static SEL_H1: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("h1").expect("h1"));
+    static SEL_H2: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("h2").expect("h2"));
+    static SEL_CAPTCHA: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
+        scraper::Selector::parse(
+            ".g-recaptcha, .h-captcha, #px-captcha, iframe[src*='recaptcha'], \
+             iframe[src*='hcaptcha'], iframe[src*='captcha-delivery'], \
+             script[src*='recaptcha'], script[src*='hcaptcha']",
+        )
+        .expect("static captcha selectors")
+    });
+    static SEL_LOGIN_FORM: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(
+        || {
+            scraper::Selector::parse(
+            "form#login_form input[type='password'], form[name='login-form'] input[type='password']",
+        )
+        .expect("login form selector")
+        },
+    );
+    static SEL_ARTICLE: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("article").expect("article"));
+    static SEL_FORM: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("form").expect("form"));
+
     let doc = scraper::Html::parse_document(&text);
     let title = doc
-        .select(&scraper::Selector::parse("title").unwrap())
+        .select(&SEL_TITLE)
         .next()
         .map(crate::extract::inline::visible_text)
         .unwrap_or_default()
         .to_lowercase();
-    let h1 = doc
-        .select(&scraper::Selector::parse("h1").unwrap())
-        .next()
+    let first_h1 = doc.select(&SEL_H1).next();
+    let h1 = first_h1
         .map(crate::extract::inline::visible_text)
         .unwrap_or_default()
         .to_lowercase();
     // A page without an `h1` leads with its first `h2` (Medium's missing
     // post: title "Medium", then `<h2>404</h2>`). Only the not-found check
     // reads it; sign-in headings keep to the title and `h1`.
-    let lead = if doc
-        .select(&scraper::Selector::parse("h1").unwrap())
-        .next()
-        .is_none()
-    {
-        doc.select(&scraper::Selector::parse("h2").unwrap())
+    let lead = if first_h1.is_none() {
+        doc.select(&SEL_H2)
             .next()
             .map(crate::extract::inline::visible_text)
             .unwrap_or_default()
@@ -494,17 +542,10 @@ pub fn content_gate(body: &[u8]) -> Option<Verdict> {
     // read as an auth gate, which is a declared outcome and hid a wall whose
     // ask is a human step. The widget is the fact; a page that merely mentions
     // a vendor in its text is not one.
-    let captcha = scraper::Selector::parse(
-        ".g-recaptcha, .h-captcha, #px-captcha, iframe[src*='recaptcha'], \
-         iframe[src*='hcaptcha'], iframe[src*='captcha-delivery'], \
-         script[src*='recaptcha'], script[src*='hcaptcha']",
-    )
-    .expect("static captcha selectors");
-    if doc.select(&captcha).next().is_some() {
+    if doc.select(&SEL_CAPTCHA).next().is_some() {
         return Some(Verdict::Challenge(Vendor::Generic));
     }
-    if doc.select(&scraper::Selector::parse("form#login_form input[type='password'], form[name='login-form'] input[type='password']").unwrap()).next().is_some()
-        && doc.select(&scraper::Selector::parse("article").unwrap()).next().is_none() {
+    if doc.select(&SEL_LOGIN_FORM).next().is_some() && doc.select(&SEL_ARTICLE).next().is_none() {
         return Some(Verdict::AuthWall);
     }
     let auth_heading = [
@@ -525,14 +566,8 @@ pub fn content_gate(body: &[u8]) -> Option<Verdict> {
         || (["sign in to ", "log in to ", "login to "]
             .iter()
             .any(|prefix| h1.starts_with(prefix))
-            && doc
-                .select(&scraper::Selector::parse("article").unwrap())
-                .next()
-                .is_none()
-            && doc
-                .select(&scraper::Selector::parse("form").unwrap())
-                .next()
-                .is_some())
+            && doc.select(&SEL_ARTICLE).next().is_none()
+            && doc.select(&SEL_FORM).next().is_some())
     {
         return Some(Verdict::AuthWall);
     }
@@ -544,12 +579,20 @@ pub fn content_gate(body: &[u8]) -> Option<Verdict> {
 /// match counts only on a page that is not a substantive document
 /// (see `interstitial_heading`).
 const INTERSTITIAL_TITLES: &[&str] = &[
+    "sorry, you have been blocked",
+    "sorry, you've been blocked",
+    "sorry, you are blocked",
+    "you have been blocked",
     "you've been blocked by network security",
     "you are blocked by network security",
     "just a moment",
     "performing security verification",
     "checking your browser",
     "verifying your browser",
+    "checking you are not a bot",
+    "making sure you're not a bot",
+    "making sure you are not a bot",
+    "verifying you are not a bot",
     "attention required",
     "verify you are human",
     "verify that you are human",
@@ -569,7 +612,8 @@ const INTERSTITIAL_MARKERS: &[&str] = &[
     "cf-chl",
     "captcha-delivery.com",
     "px-captcha",
-    "_Incapsula_Resource",
+    "_incapsula_resource",
+    "anubis_challenge",
 ];
 
 /// Strong interstitial detection: a page whose TITLE or first H1 is
@@ -711,15 +755,22 @@ pub fn auth_shell(body: &[u8]) -> bool {
     // strip script/style blocks: markers there are code, not CTA
     let mut clean = String::with_capacity(text.len());
     let mut rest = text.as_str();
-    while let Some(pos) = rest.find("<script").or_else(|| rest.find("<style")) {
+    while let Some((pos, close)) = match (rest.find("<script"), rest.find("<style")) {
+        (Some(a), Some(b)) if a <= b => Some((a, "</script")),
+        (Some(_), Some(b)) => Some((b, "</style")),
+        (Some(a), None) => Some((a, "</script")),
+        (None, Some(b)) => Some((b, "</style")),
+        (None, None) => None,
+    } {
         clean.push_str(&rest[..pos]);
-        let close = if rest[pos..].starts_with("<script") {
-            "</script"
-        } else {
-            "</style"
-        };
         match rest[pos..].find(close) {
-            Some(e) => rest = &rest[pos + e + close.len()..],
+            Some(e) => {
+                let after = &rest[pos + e + close.len()..];
+                rest = match after.find('>') {
+                    Some(gt) => &after[gt + 1..],
+                    None => "",
+                };
+            }
             None => {
                 rest = "";
                 break;
@@ -803,11 +854,15 @@ pub fn js_micro_shell(body: &[u8], markdown_len: usize) -> bool {
     body.len() < 2048 && markdown_len < 150 && body.windows(7).any(|w| w == b"<script")
 }
 
+fn fold_apostrophes(s: &str) -> String {
+    s.replace(['\u{2019}', '\u{2018}', '\u{02bc}'], "'")
+}
+
 pub fn challenge_text(text: &str) -> bool {
     if text.chars().count() > 1200 {
         return false;
     }
-    let lower = text.to_lowercase();
+    let lower = fold_apostrophes(&text.to_lowercase());
     lower.lines().any(|line| {
         let line = line.trim().trim_start_matches('#').trim();
         INTERSTITIAL_TITLES.iter().any(|m| line.starts_with(m))
@@ -858,20 +913,21 @@ fn interstitial_heading(lower_text: &str, visible: usize) -> bool {
                 let t = &lower_text[from..from + end];
                 // Strip nested tags inside the title (h1 can wrap spans).
                 let mut inside_tag = false;
-                let cleaned: String = t
-                    .chars()
-                    .filter(|c| match c {
-                        '<' => {
-                            inside_tag = true;
-                            false
-                        }
-                        '>' => {
-                            inside_tag = false;
-                            false
-                        }
-                        _ => !inside_tag,
-                    })
-                    .collect();
+                let cleaned: String = fold_apostrophes(
+                    &t.chars()
+                        .filter(|c| match c {
+                            '<' => {
+                                inside_tag = true;
+                                false
+                            }
+                            '>' => {
+                                inside_tag = false;
+                                false
+                            }
+                            _ => !inside_tag,
+                        })
+                        .collect::<String>(),
+                );
                 // A PX human gate can put thousands of translated help
                 // characters inside <article>. Require the observed gate
                 // heading and a real widget element, not an inactive script.
@@ -899,6 +955,12 @@ fn interstitial_heading(lower_text: &str, visible: usize) -> bool {
 }
 
 fn vendor_from_markers(lower_text: &str) -> Option<Vendor> {
+    // Active DataDome challenge iframe before generic Cloudflare markers:
+    // sites behind Cloudflare CDN can carry passive `challenge-platform`
+    // alongside an active DataDome `captcha-delivery.com` wall (#474).
+    if lower_text.contains("captcha-delivery.com") {
+        return Some(Vendor::DataDome);
+    }
     if lower_text.contains("challenges.cloudflare.com")
         || lower_text.contains("challenge-platform")
         || lower_text.contains("cf-chl")
@@ -907,7 +969,7 @@ fn vendor_from_markers(lower_text: &str) -> Option<Vendor> {
     {
         return Some(Vendor::Cloudflare);
     }
-    if lower_text.contains("captcha-delivery.com") || lower_text.contains("datadome") {
+    if lower_text.contains("datadome") {
         return Some(Vendor::DataDome);
     }
     if lower_text.contains("px-captcha") || lower_text.contains("perimeterx") {
@@ -930,24 +992,37 @@ pub fn visible_text_count(html: &[u8]) -> usize {
     while i < b.len() {
         match b[i] {
             b'<' => {
-                // Skip script/style/noscript bodies entirely.
-                let close: &[u8] = if starts_ci(&b[i + 1..], b"script") {
-                    b"</script"
-                } else if starts_ci(&b[i + 1..], b"style") {
-                    b"</style"
-                } else if starts_ci(&b[i + 1..], b"noscript") {
-                    b"</noscript"
+                // Skip script/style/noscript bodies entirely (require a tag
+                // name boundary so `<styled-div>` is not treated as `<style>`).
+                let close: Option<&[u8]> = if starts_tag_ci(&b[i + 1..], b"script") {
+                    Some(b"</script")
+                } else if starts_tag_ci(&b[i + 1..], b"style") {
+                    Some(b"</style")
+                } else if starts_tag_ci(&b[i + 1..], b"noscript") {
+                    Some(b"</noscript")
                 } else {
-                    // Not a skipped tag : skip to end of this tag.
-                    while i < b.len() && b[i] != b'>' {
-                        i += 1;
-                    }
-                    i += 1;
-                    continue;
+                    None
                 };
-                i = find_ci(b, close, i + 8)
-                    .map(|p| p + close.len() + 1)
-                    .unwrap_or(b.len());
+                // Advance past the opening tag first so `find_ci` never skips
+                // the closing tag of an empty `<style></style>` element.
+                while i < b.len() && b[i] != b'>' {
+                    i += 1;
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+                if let Some(close) = close {
+                    i = match find_ci(b, close, i) {
+                        Some(p) => {
+                            let mut end = p + close.len();
+                            while end < b.len() && b[end] != b'>' {
+                                end += 1;
+                            }
+                            (end + 1).min(b.len())
+                        }
+                        None => b.len(),
+                    };
+                }
             }
             c if !c.is_ascii_whitespace() => {
                 n += 1;
@@ -957,6 +1032,12 @@ pub fn visible_text_count(html: &[u8]) -> usize {
         }
     }
     n
+}
+
+fn starts_tag_ci(b: &[u8], pat: &[u8]) -> bool {
+    starts_ci(b, pat)
+        && b.get(pat.len())
+            .is_some_and(|&next| next == b'>' || next == b'/' || next.is_ascii_whitespace())
 }
 
 fn starts_ci(b: &[u8], pat: &[u8]) -> bool {
@@ -984,34 +1065,28 @@ fn classify_wall(
     // Header-based detection is always active: a
     // cf-mitigated / x-datadome header never lies,
     // regardless of page size.
-    if is_cf && (status == 403 || status == 503) {
-        // CF 403/503: could be a challenge page OR a
-        // WAF block / origin error. Check body for
-        // challenge markers before classifying.
-        if allow_body_markers
-            && (text.contains("just a moment")
-                || text.contains("cf-chl")
-                || text.contains("challenge-platform")
-                || text.contains("cf-turnstile")
-                || text.contains("challenges.cloudflare.com")
-                || text.contains("attention required"))
-        {
-            return Verdict::Challenge(Vendor::Cloudflare);
-        }
-        // No challenge markers : WAF block (403) or
-        // origin error (503). There is nothing to solve.
-        return Verdict::Blocked;
+    //
+    // Explicit edge challenge header (`cf-mitigated: challenge`) wins first:
+    // Cloudflare intercepted at the edge before the origin ran.
+    let cf_mitigated = header(headers, "cf-mitigated")
+        .map(|v| v.to_lowercase().contains("challenge"))
+        .unwrap_or(false);
+    if cf_mitigated && (status == 403 || status == 429 || status == 503) {
+        return Verdict::Challenge(Vendor::Cloudflare);
     }
-    // DataDome: the x-datadome header is present on ALL responses
-    // from DataDome-protected sites (200s with real content AND 403
-    // challenge pages). The header alone is NOT a wall signal :
-    // DataDome runs in monitoring mode on many sites (Forbes,
-    // Reddit), tagging every response but only blocking on
-    // actual bot detection. The wall is:
-    //   - 403/429 + x-datadome = challenge (always, regardless of body)
+    // DataDome: checked BEFORE the generic `is_cf` CDN branch so a DataDome
+    // wall behind Cloudflare CDN (`server: cloudflare`, `cf-ray`,
+    // `x-datadome: protected`, passive `challenge-platform` + active
+    // `captcha-delivery.com`) reports `Vendor::DataDome` instead of being
+    // misattributed to Cloudflare (#474).
+    //
+    // The `x-datadome` header is present on ALL responses from
+    // DataDome-protected sites (200s with real content AND 403 challenge
+    // pages). The wall is:
+    //   - 403/429/503 + x-datadome/x-datadome-cid = challenge (always)
     //   - 200 + x-datadome + small body + datadome/captcha markers = challenge
     //   - 200 + x-datadome + large body = ContentOk (monitoring mode)
-    if header(headers, "x-datadome").is_some() {
+    if header(headers, "x-datadome").is_some() || header(headers, "x-datadome-cid").is_some() {
         // On error statuses, x-datadome always means challenge.
         if status == 403 || status == 429 || status == 503 {
             return Verdict::Challenge(Vendor::DataDome);
@@ -1029,6 +1104,24 @@ fn classify_wall(
         }
         // 200 with x-datadome but no body markers = real content.
         // Fall through to other checks / ContentOk.
+    }
+    if is_cf && (status == 403 || status == 503) {
+        // CF 403/503: could be a challenge page OR a
+        // WAF block / origin error. Check body for
+        // challenge markers before classifying.
+        if allow_body_markers
+            && (text.contains("just a moment")
+                || text.contains("cf-chl")
+                || text.contains("challenge-platform")
+                || text.contains("cf-turnstile")
+                || text.contains("challenges.cloudflare.com")
+                || text.contains("attention required"))
+        {
+            return Verdict::Challenge(Vendor::Cloudflare);
+        }
+        // No challenge markers : WAF block (403) or
+        // origin error (503). There is nothing to solve.
+        return Verdict::Blocked;
     }
 
     // Body markers below. On 2xx these only run for SMALL
@@ -1050,9 +1143,21 @@ fn classify_wall(
         return Verdict::Challenge(Vendor::Generic);
     }
 
+    // DataDome body markers: checked before generic Cloudflare CDN body rules
+    // so a DataDome challenge behind Cloudflare CDN reports DataDome even when
+    // `x-datadome` was stripped. "captcha-delivery.com" is challenge-specific;
+    // "datadome" alone matches the monitoring script (js.datadome.co/tags.js).
+    if text.contains("captcha-delivery.com")
+        || (text.contains("datadome") && text.contains("captcha"))
+    {
+        return Verdict::Challenge(Vendor::DataDome);
+    }
     // Cloudflare
     if is_cf || text.contains("cf-chl") || text.contains("cloudflare") {
-        if text.contains("attention required") {
+        if text.contains("attention required")
+            || text.contains("sorry, you have been blocked")
+            || (text.contains("you have been blocked") && text.contains("unable to access"))
+        {
             return Verdict::Blocked; // CF hard block page
         }
         if text.contains("just a moment")
@@ -1066,17 +1171,6 @@ fn classify_wall(
         {
             return Verdict::Challenge(Vendor::Cloudflare);
         }
-    }
-    // DataDome body markers: "captcha-delivery.com" is the
-    // challenge-specific script URL. "datadome" alone matches
-    // the monitoring script (js.datadome.co/tags.js) present on
-    // ALL DataDome-protected pages, even real content.
-    // Only trigger on the challenge marker, or "datadome" +
-    // "captcha" together.
-    if text.contains("captcha-delivery.com")
-        || (text.contains("datadome") && text.contains("captcha"))
-    {
-        return Verdict::Challenge(Vendor::DataDome);
     }
     // Akamai: block pages carry "Reference #…" +
     // edgesuite. A bare "akamai" match false-positives on
@@ -1133,11 +1227,14 @@ fn classify_wall(
     }
     // Generic challenge signals on error statuses.
     if status == 403 || status == 503 || status == 429 {
-        if header(headers, "set-cookie").is_some() {
+        if status != 503 && header(headers, "set-cookie").is_some() {
             return Verdict::Challenge(Vendor::Generic); // cookie-warm retry candidate
         }
         if text.contains("captcha") || text.contains("are you a robot") || text.contains("bot") {
             return Verdict::Challenge(Vendor::Generic);
+        }
+        if status == 503 {
+            return Verdict::ServerError;
         }
         return Verdict::Blocked;
     }
@@ -1502,13 +1599,14 @@ mod tests {
     }
 
     #[test]
-    fn detect_500_is_blocked_not_content() {
-        // A 500 status code should NOT be ContentOk : it's a server error.
+    fn detect_500_is_server_error_not_content_or_wall() {
+        // A 500 status code is a transient server error, never ContentOk or a bot wall.
         let body = b"<html><body>500 Internal Server Error</body></html>";
         let v = detect(500, &[], body);
-        assert!(
-            matches!(v, Verdict::Blocked),
-            "got {v:?} : 500 must be Blocked, not ContentOk"
+        assert_eq!(
+            v,
+            Verdict::ServerError,
+            "got {v:?} : 500 must be ServerError"
         );
     }
 
@@ -1524,13 +1622,58 @@ mod tests {
     }
 
     #[test]
-    fn detect_502_is_blocked_not_content() {
-        // A 502 Bad Gateway should NOT be ContentOk.
+    fn detect_502_is_server_error_not_content_or_wall() {
+        // A 502 Bad Gateway is a transient server error, never ContentOk or a bot wall.
         let body = b"<html><body>502 Bad Gateway</body></html>";
         let v = detect(502, &[], body);
+        assert_eq!(
+            v,
+            Verdict::ServerError,
+            "got {v:?} : 502 must be ServerError"
+        );
+    }
+
+    #[test]
+    fn detect_204_and_empty_200_are_empty_not_wall() {
+        assert_eq!(detect(204, &[], b""), Verdict::Empty);
+        assert_eq!(detect(200, &[], b""), Verdict::Empty);
+        assert_eq!(detect(200, &[], b"   \n\t "), Verdict::Empty);
+        // Plain origin 503 with no vendor markers is ServerError; CF 503 stays Challenge.
+        assert_eq!(detect(503, &[], b""), Verdict::ServerError);
+        assert_eq!(
+            detect(
+                503,
+                &[("cf-mitigated".into(), "challenge".into())],
+                b"<html><title>Just a moment...</title></html>"
+            ),
+            Verdict::Challenge(Vendor::Cloudflare)
+        );
+    }
+
+    #[test]
+    fn detect_dom_smart_catches_sorry_you_have_been_blocked() {
+        let cf_block = format!(
+            "<html><head><title>Attention Required! | Cloudflare</title></head>\
+             <body><h1>Sorry, you have been blocked</h1><p>You are unable to access capterra.com. {}</p></body></html>",
+            "Why have I been blocked? This website is using a security service to protect itself. "
+                .repeat(6)
+        );
         assert!(
-            matches!(v, Verdict::Blocked),
-            "got {v:?} : 502 must be Blocked"
+            matches!(
+                detect_dom_smart(cf_block.as_bytes()),
+                Verdict::Challenge(_) | Verdict::Blocked
+            ),
+            "Cloudflare block page with 500+ chars must not pass as ContentOk"
+        );
+        // Even without "Attention Required" in title, H1 "Sorry, you have been blocked" is detected.
+        let generic_block = "<html><head><title>Blocked</title></head>\
+            <body><h1>Sorry, you have been blocked</h1><p>You are unable to access this website right now.</p></body></html>";
+        assert!(
+            matches!(
+                detect_dom_smart(generic_block.as_bytes()),
+                Verdict::Challenge(_) | Verdict::Blocked
+            ),
+            "Sorry, you have been blocked H1 must be detected"
         );
     }
 
@@ -1923,5 +2066,108 @@ mod wave_w_honesty_tests {
             b"<html><body><script>x</script><p>word word word word word word word word word word word word</p></body></html>",
             420
         ));
+    }
+
+    #[test]
+    fn issue_473_self_hosted_pow_bot_checks_are_challenges_not_content() {
+        // go-away Forgejo theme (redlib.r4fo.com, HTTP 200).
+        let go_away = b"<html><head><title>Checking you are not a bot</title>\
+            <link rel=\"stylesheet\" href=\"/.well-known/r4fo-check/assets/static/forgejo/style.css\">\
+            </head><body><h1 id=\"title\">Checking you are not a bot</h1>\
+            <p>Preparing verification</p>\
+            <p>This is taking longer than expected. Your browser is still working.</p>\
+            <p>This browser blocks WebAssembly, which this browser check needs.</p>\
+            <p>I'm sorry, JavaScript is required to complete this browser check.</p></body></html>";
+        assert_eq!(
+            detect(200, &[("server".into(), "openresty".into())], go_away),
+            Verdict::Challenge(Vendor::Generic)
+        );
+        assert!(challenge_text(
+            "Checking you are not a bot\nPreparing verification"
+        ));
+
+        // Anubis PoW page (straight and typographic apostrophes).
+        for title in [
+            "Making sure you're not a bot!",
+            "Making sure you\u{2019}re not a bot!",
+        ] {
+            let anubis = format!(
+                "<html><head><title>{title}</title></head><body><h1>{title}</h1>\
+                <p>Protected by Anubis.</p><script id=\"anubis_challenge\" type=\"application/json\">{{}}</script></body></html>"
+            );
+            assert_eq!(
+                detect(200, &[], anubis.as_bytes()),
+                Verdict::Challenge(Vendor::Generic),
+                "title={title}"
+            );
+        }
+
+        // Negative: a substantive article discussing PoW bot checks stays ContentOk.
+        let article = format!(
+            "<html><head><title>Checking you are not a bot: how proof-of-work challenges work</title></head>\
+            <body><article><h1>Checking you are not a bot</h1><p>{}</p></article></body></html>",
+            "Self-hosted proof-of-work gateways like Anubis and go-away protect git forges from scrapers. ".repeat(25)
+        );
+        assert_eq!(detect(200, &[], article.as_bytes()), Verdict::ContentOk);
+    }
+
+    #[test]
+    fn issue_474_datadome_behind_cloudflare_cdn_is_datadome_not_cloudflare() {
+        // Exact g2.com response shape: Cloudflare CDN headers + passive
+        // `challenge-platform` script in the body, while DataDome actively
+        // issued the 403 block (`x-datadome: protected`, `x-datadome-cid`,
+        // `captcha-delivery.com` iframe).
+        let headers = vec![
+            ("server".into(), "cloudflare".into()),
+            ("cf-ray".into(), "9123456789abcdef-SIN".into()),
+            ("x-datadome".into(), "protected".into()),
+            ("x-datadome-cid".into(), "AHrlqAAAAAMA12345".into()),
+            ("set-cookie".into(), "datadome=abc123; Path=/".into()),
+        ];
+        let body = b"<html><head><title>g2.com</title></head><body>\
+            <script src=\"https://geo.captcha-delivery.com/captcha/?initialCid=abc\"></script>\
+            <iframe src=\"https://geo.captcha-delivery.com/captcha/\"></iframe>\
+            <script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script></body></html>";
+        assert_eq!(
+            detect(403, &headers, body),
+            Verdict::Challenge(Vendor::DataDome)
+        );
+
+        // Negative 1: when Cloudflare itself mitigates at the edge
+        // (`cf-mitigated: challenge`), Cloudflare wins even if x-datadome is
+        // present.
+        let mut cf_headers = headers.clone();
+        cf_headers.push(("cf-mitigated".into(), "challenge".into()));
+        assert_eq!(
+            detect(403, &cf_headers, body),
+            Verdict::Challenge(Vendor::Cloudflare)
+        );
+
+        // Negative 2: HTTP 200 with Cloudflare CDN + DataDome monitoring mode
+        // + real content remains ContentOk.
+        let ok_body = format!(
+            "<html><head><title>Slack Reviews</title></head><body><article><p>{}</p></article></body></html>",
+            "Verified user review of team messaging features. ".repeat(40)
+        );
+        assert_eq!(
+            detect(200, &headers, ok_body.as_bytes()),
+            Verdict::ContentOk
+        );
+    }
+
+    #[test]
+    fn visible_text_count_handles_empty_style_and_custom_styled_tags() {
+        assert_eq!(visible_text_count(b"<style></style><p>Hello</p>"), 5);
+        assert_eq!(visible_text_count(b"<styled-div>Hello</styled-div>"), 5);
+        assert_eq!(
+            visible_text_count(b"<style>body{color:red}</style><p>World</p>"),
+            5
+        );
+    }
+
+    #[test]
+    fn detect_interstitial_matches_incapsula_resource_marker() {
+        let body = b"<html><head></head><body><iframe src=\"/_Incapsula_Resource?SWJIYLWA=1\"></iframe></body></html>";
+        assert_eq!(detect_interstitial(body), Some(Vendor::Imperva));
     }
 }

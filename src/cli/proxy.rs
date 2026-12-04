@@ -39,6 +39,12 @@ pub(crate) struct ProbeResult {
 
 pub async fn run(args: &[String]) {
     cli::init();
+    // Asking for help on any subcommand (e.g. `proxy clear --help`) MUST print
+    // help and return — never execute a destructive action.
+    if args.iter().skip(2).any(|a| a == "-h" || a == "--help") {
+        help();
+        return;
+    }
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("help");
 
     // Each subcommand declares its own flags; an unknown one is refused
@@ -752,7 +758,7 @@ async fn cmd_export(args: &[String]) {
 /// Connect through the proxy to api.ipify.org:80 via HTTP/1.0.
 /// No TLS : we're testing the tunnel, not the TLS stack. The
 /// response body is the exit IP address.
-async fn probe_proxy(px: &Proxy) -> ProbeResult {
+pub(crate) async fn probe_proxy(px: &Proxy) -> ProbeResult {
     let t0 = Instant::now();
 
     // Step 1: tunnel through the proxy to the probe endpoint.
@@ -992,6 +998,10 @@ pub fn help() {
     );
     println!();
     cli::print_nav(&[
+        (
+            "donsetch settings proxies",
+            "interactive proxy & health TUI",
+        ),
         ("donsetch proxy check", "probe latency & exit IPs"),
         ("donsetch status", "active routing summary"),
     ]);

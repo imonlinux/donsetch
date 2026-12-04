@@ -21,7 +21,8 @@ pub mod fetch;
 mod http;
 pub mod hydrate;
 pub mod identity;
-mod mine;
+pub mod mine;
+mod splash;
 pub mod state;
 mod synthesize;
 mod webcrypto;
@@ -49,11 +50,12 @@ mod testkit;
 
 pub use classify::{Class, Wall};
 pub use contract::Contract;
-pub use fetch::{Attempt, Outcome};
+pub use fetch::{Attempt, ContractProof, CookieProof, Outcome};
 pub use http::{
-    add_trust_pem, default_hop, proxy_url, Cancel, Hop, HopGuard, Kind, Policy, RequestStart,
-    ResponseHead, CANCELLED, DOCUMENT_BODY_MAX, REDIRECTS_MAX,
+    add_trust_pem, base64, default_hop, proxy_url, Cancel, Hop, HopGuard, Kind, Policy,
+    RequestStart, ResponseHead, CANCELLED, DOCUMENT_BODY_MAX, REDIRECTS_MAX,
 };
+pub use mine::{BlueprintKind, MinedContract};
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -120,6 +122,8 @@ impl Request {
 #[derive(Clone, Debug)]
 pub struct Once {
     pub url: String,
+    /// HTTP method (`None` defaults to `"GET"`).
+    pub method: Option<String>,
     /// The identity to present (`identity::names()`); `None` is `chrome-local`,
     /// the reference browser's own.
     pub identity: Option<String>,
@@ -133,11 +137,21 @@ pub struct Once {
     pub headers: Vec<(String, String)>,
     /// Spend and keep this identity's cookies for the URL's host.
     pub cookies: bool,
+    /// The request body (a form POST's fields); `None` sends none.
+    pub body: Option<Vec<u8>>,
     /// The whole request, redirects included.
     pub timeout: Duration,
     /// Refuse a body larger than this (default: [`DOCUMENT_BODY_MAX`]).
     pub cap: Option<usize>,
     pub policy: Policy,
+    /// Allow dialing private/loopback addresses on direct connections.
+    /// Production leaves this `false`; explicit private-egress opt-ins and
+    /// local test fixtures set `true`.
+    pub allow_private: bool,
+    /// Force HTTP/1.1 (disables HTTP/2 ALPN/ALPS negotiation). Used for origins
+    /// such as Yahoo Search that close HTTP/2 connections with protocol errors
+    /// or empty 500s on slow/proxied routes (#494).
+    pub http1_only: bool,
 }
 
 impl Once {
@@ -145,17 +159,21 @@ impl Once {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            method: None,
             identity: None,
             proxy: None,
             kind: Kind::Navigate,
             headers: Vec::new(),
             cookies: false,
+            body: None,
             timeout: Duration::from_secs(15),
             cap: None,
             policy: Policy {
                 request_max: Duration::MAX,
                 ..Policy::default()
             },
+            allow_private: false,
+            http1_only: false,
         }
     }
 }
@@ -167,6 +185,9 @@ pub struct Reply {
     /// The URL that answered (after the redirects followed).
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// Unexpired `(name, value)` cookies accumulated for the final origin across
+    /// all hops of this request (last value wins per cookie name).
+    pub cookies: Vec<(String, String)>,
     pub bytes: Vec<u8>,
     pub identity: &'static str,
     pub version: String,
@@ -192,6 +213,28 @@ pub struct Session {
     cache: std::sync::Arc<cache::PageCache>,
     /// The state file, when the session persists.
     path: Option<std::path::PathBuf>,
+}
+
+/// Maximum warm idle workers kept pooled per session: keeps warm HTTP/2
+/// connection pools ready for steady traffic while reclaiming burst workers
+/// (and their Tokio runtimes + BoringSSL client contexts) after parallel
+/// searches, batch fetches, or crawls.
+const MAX_IDLE_WORKERS: usize = 4;
+
+fn return_worker(idle: &Mutex<Vec<fetch::Worker>>, worker: fetch::Worker) {
+    let mut pool = lock(idle);
+    if pool.len() < MAX_IDLE_WORKERS {
+        pool.push(worker);
+    }
+    // Excess burst workers drop outside the lock once `worker` goes out of scope.
+}
+
+/// Counts reported by `Session::reset_host_opts` / `reset_host_contracts` (#496).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostResetCounts {
+    pub cookies_removed: usize,
+    pub cookies_kept: usize,
+    pub contracts_removed: usize,
 }
 
 impl Session {
@@ -287,7 +330,7 @@ impl Session {
         if request.learn {
             self.learn(&before, &after);
         }
-        lock(&self.idle).push(worker);
+        return_worker(&self.idle, worker);
         outcome
     }
 
@@ -311,7 +354,7 @@ impl Session {
         if once.cookies {
             self.learn(&before, &after);
         }
-        lock(&self.idle).push(worker);
+        return_worker(&self.idle, worker);
         reply
     }
 
@@ -353,6 +396,185 @@ impl Session {
     /// A copy of what the session has learned so far.
     pub fn state(&self) -> state::State {
         lock(&self.state).clone()
+    }
+
+    /// Store cookies harvested outside this session's own wire — a browser
+    /// render — for `(host, identity)`, and write them when the session
+    /// persists. What is stored is what that identity's next request sends, so
+    /// the caller proves them with a real request (see [`Session::forget_cookies`]
+    /// for the failure path) rather than trusting the render's word.
+    pub fn learn_cookies(&self, host: &str, identity: &str, cookies: Vec<state::StoredCookie>) {
+        if cookies.is_empty() {
+            return;
+        }
+        let host = host.to_ascii_lowercase();
+        self.mutate(move |state| state.store_cookies(&host, identity, cookies));
+    }
+
+    /// Drop every cookie `identity` holds for `host`: a harvested set whose
+    /// proof did not hold is worse than none.
+    pub fn forget_cookies(&self, host: &str, identity: &str) {
+        let host = host.to_ascii_lowercase();
+        self.mutate(move |state| state.forget_cookies(&host, identity));
+    }
+
+    /// Remember `identity` as the preferred first-contact identity for `host`
+    /// once harvested cookies have been proven on a real local request.
+    pub fn prefer_identity(&self, host: &str, identity: &str) {
+        let host = host.to_ascii_lowercase();
+        let identity = identity.to_string();
+        self.mutate(move |state| {
+            state.origin_mut(&host).chosen = Some(identity);
+        });
+    }
+
+    /// Store a request contract mined outside this session's own lane — from a
+    /// browser render — and write it when the session persists. Marks the host's
+    /// route as `"replay"` so the next encounter tries the mined contract before
+    /// hitting a walled HTML shell; the replay path verifies it structurally on
+    /// every use and drops it on a break, so a stale contract costs one request,
+    /// never a wrong answer.
+    pub fn learn_contract(&self, contract: MinedContract) {
+        let host = contract.host.to_ascii_lowercase();
+        self.mutate(move |state| {
+            state.store_contract(contract);
+            state.origin_mut(&host).route = Some("replay".into());
+        });
+    }
+
+    /// True when the session holds a mined request contract matching `(host, url)`.
+    pub fn has_contract_for(&self, host: &str, url: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        lock(&self.state).contract_any(&host, url).is_some()
+    }
+
+    /// Clear all cookies and replay contracts stored for `host` (used by
+    /// `donsetch browser reset [host]`), persisting when the session persists.
+    pub fn reset_host(&self, host: &str) {
+        let _ = self.reset_host_opts(host, false);
+    }
+
+    /// Clear learned contracts and (unless `keep_cookies`) cookies for `host`,
+    /// returning exact counts of what was removed vs preserved (#496).
+    pub fn reset_host_opts(&self, host: &str, keep_cookies: bool) -> HostResetCounts {
+        let host = host.to_ascii_lowercase();
+        let out = std::sync::Arc::new(Mutex::new(HostResetCounts::default()));
+        let out_c = std::sync::Arc::clone(&out);
+        self.mutate(move |state| {
+            let contracts_removed = state.forget_contracts_for_host(&host);
+            let (cookies_removed, cookies_kept) = if keep_cookies {
+                (0, state.count_cookies_for_host(&host))
+            } else {
+                (state.forget_all_cookies_for_host(&host), 0)
+            };
+            *lock(&out_c) = HostResetCounts {
+                cookies_removed,
+                cookies_kept,
+                contracts_removed,
+            };
+        });
+        let counts = *lock(&out);
+        counts
+    }
+
+    /// Clear only mined replay contracts for `host`, leaving all cookies intact (#496).
+    pub fn reset_host_contracts(&self, host: &str) -> HostResetCounts {
+        self.reset_host_opts(host, true)
+    }
+
+    /// Clear all mined replay contracts across every origin, leaving all cookies
+    /// intact (#496).
+    pub fn reset_all_contracts(&self) -> HostResetCounts {
+        let out = std::sync::Arc::new(Mutex::new(HostResetCounts::default()));
+        let out_c = std::sync::Arc::clone(&out);
+        self.mutate(move |state| {
+            let contracts_removed = state.forget_all_contracts();
+            let cookies_kept: usize = state
+                .cookies
+                .values()
+                .flat_map(|per_id| per_id.values())
+                .map(Vec::len)
+                .sum();
+            *lock(&out_c) = HostResetCounts {
+                cookies_removed: 0,
+                cookies_kept,
+                contracts_removed,
+            };
+        });
+        let counts = *lock(&out);
+        counts
+    }
+
+    /// Count mined replay contracts currently stored for `host`.
+    pub fn contract_count_for_host(&self, host: &str) -> usize {
+        lock(&self.state).count_contracts_for_host(host)
+    }
+
+    /// Count cookies currently stored for `host` (including covering parent domains).
+    pub fn cookie_count_for_host(&self, host: &str) -> usize {
+        lock(&self.state).count_cookies_for_host(host)
+    }
+
+    /// Inventory of `(cookies, contracts)` per host currently stored in this session.
+    pub fn host_inventory(&self) -> std::collections::BTreeMap<String, (usize, usize)> {
+        lock(&self.state).host_inventory()
+    }
+
+    /// Prove candidate cookies in complete isolation (cloned worker state; never
+    /// mutates the live shared jar). Returns a [`CookieProof`] checked against
+    /// the generic content contract (`Class::Content`).
+    pub fn prove_cookies(
+        &self,
+        url: &str,
+        host: &str,
+        identity: &str,
+        cookies: &[state::StoredCookie],
+        allow_private: bool,
+        timeout: std::time::Duration,
+    ) -> CookieProof {
+        let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
+            fetch::Worker::learning(state::State::default(), std::sync::Arc::clone(&self.cache))
+        });
+        let snapshot = lock(&self.state).clone();
+        worker.swap_state(snapshot);
+        let proof = worker.prove_cookies(url, host, identity, cookies, allow_private, timeout);
+        let _ = worker.swap_state(state::State::default());
+        lock(&self.idle).push(worker);
+        proof
+    }
+
+    /// Prove a mined contract against the session's current cookie jar (plus any
+    /// candidate `extra_cookies` on the isolated worker snapshot) with one
+    /// bounded plain-HTTP call before deciding whether to store it.
+    pub fn prove_contract(
+        &self,
+        doc_url: &str,
+        contract: &MinedContract,
+        extra_cookies: &[state::StoredCookie],
+        allow_private: bool,
+        timeout: std::time::Duration,
+    ) -> ContractProof {
+        let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
+            fetch::Worker::learning(state::State::default(), std::sync::Arc::clone(&self.cache))
+        });
+        let snapshot = lock(&self.state).clone();
+        worker.swap_state(snapshot);
+        let proof = worker.prove_contract(doc_url, contract, extra_cookies, allow_private, timeout);
+        let _ = worker.swap_state(state::State::default());
+        lock(&self.idle).push(worker);
+        proof
+    }
+
+    /// Apply one change to the shared state the way a learning call does:
+    /// diff against the prior copy, fold in, and write when persisting.
+    fn mutate(&self, change: impl FnOnce(&mut state::State)) {
+        let before = lock(&self.state).clone();
+        {
+            let mut shared = lock(&self.state);
+            change(&mut shared);
+        }
+        let after = lock(&self.state).clone();
+        self.learn(&before, &after);
     }
 }
 

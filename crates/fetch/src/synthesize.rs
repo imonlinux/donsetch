@@ -51,15 +51,22 @@ pub fn fuse_dom_and_transcript(
 
     // 2. Score individual transcript responses (OpenAPI, HTML fragment, Entity JSON, Collection JSON).
     let mut best: Option<(usize, String, String, String)> = None;
+    // Every usable candidate, so a payload that does not answer the URL's own
+    // question can be passed over for one that does.
+    let mut candidates: Vec<(usize, String, String, String)> = Vec::new();
+    // The request each candidate came from: its own URL says which question it
+    // answered.
+    let mut request_urls: Vec<String> = Vec::new();
     let mut combined_sections: Vec<String> = Vec::new();
     let mut combined_title = String::new();
 
     for entry in &data_entries {
         let body = entry.body.as_deref().unwrap_or_default().trim();
         if let Ok(json) = serde_json::from_str::<Value>(body) {
-            if let Some((score, title, html, note)) = synthesize_openapi(&json, &entry.url)
+            if let Some(scored) = synthesize_openapi(&json, &entry.url)
                 .or_else(|| synthesize_json_payload(&json, &entry.url, page_url))
             {
+                let (score, title, html, note) = scored;
                 if score >= 250 {
                     if combined_title.is_empty() && !title.is_empty() {
                         combined_title = title.clone();
@@ -69,8 +76,10 @@ pub fn fuse_dom_and_transcript(
                     }
                 }
                 if best.as_ref().is_none_or(|(b, _, _, _)| score > *b) {
-                    best = Some((score, title, html, note));
+                    best = Some((score, title.clone(), html.clone(), note.clone()));
                 }
+                candidates.push((score, title, html, note));
+                request_urls.push(entry.url.clone());
             }
         } else if looks_like_html_fragment(body) {
             let text_len = visible_fragment_chars(body);
@@ -79,8 +88,10 @@ pub fn fuse_dom_and_transcript(
                 let title = extract_first_heading(body).unwrap_or_default();
                 let note = "synthesized html fragment from wire transcript".to_string();
                 if best.as_ref().is_none_or(|(b, _, _, _)| score > *b) {
-                    best = Some((score, title, body.to_string(), note));
+                    best = Some((score, title.clone(), body.to_string(), note.clone()));
                 }
+                candidates.push((score, title, body.to_string(), note));
+                request_urls.push(entry.url.clone());
             }
         } else if body.len() >= 250 && (body.starts_with("# ") || body.contains("\n## ")) {
             let rendered = render_markdown_to_html(body, page_url);
@@ -93,8 +104,10 @@ pub fn fuse_dom_and_transcript(
                 .to_string();
             let note = "synthesized markdown document from wire transcript".to_string();
             if best.as_ref().is_none_or(|(b, _, _, _)| score > *b) {
-                best = Some((score, title, rendered, note));
+                best = Some((score, title.clone(), rendered.clone(), note.clone()));
             }
+            candidates.push((score, title, rendered, note));
+            request_urls.push(entry.url.clone());
         }
     }
 
@@ -102,7 +115,74 @@ pub fn fuse_dom_and_transcript(
     if score < 180 {
         return None;
     }
-    let section_html = if combined_sections.len() > 1 {
+    // The answer must answer the question. When the caller's URL carries a
+    // search query, a fused payload that never mentions it is a different
+    // question answered well — Target's search page fetched its store list and
+    // delivery options alongside the products, and the store list scored higher.
+    // Non-search query parameters (utm_*, intl=nosplash, tab, ref) never trigger
+    // this filter, so entity/OpenAPI/fragment pages with tracking params stay intact.
+    let terms = url_terms(page_url);
+    let primary_html = if terms.is_empty() {
+        primary_html
+    } else {
+        let mentions = |html: &str| {
+            let lower = html.to_ascii_lowercase();
+            terms.iter().any(|term| lower.contains(term.as_str()))
+        };
+        let collections: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, _, note))| note.contains(" items from wire transcript"))
+            .collect();
+        if collections.is_empty() {
+            // No JSON collection answered; keep a non-collection candidate only
+            // if its request URL or rendered body actually answers the query.
+            let matched = candidates
+                .iter()
+                .enumerate()
+                .filter(|(index, (score, _, html, _))| {
+                    *score >= 180
+                        && (request_urls.get(*index).is_some_and(|url| {
+                            let low = url.to_ascii_lowercase();
+                            terms.iter().any(|term| low.contains(term.as_str()))
+                        }) || mentions(html))
+                })
+                .max_by_key(|(_, (score, _, _, _))| *score);
+            match matched {
+                Some((_, (_, _, html, _))) => html.clone(),
+                None => return None,
+            }
+        } else {
+            // The request that asked the question names it too: Target's product
+            // list comes from a request whose own URL carries `keyword=headphones`,
+            // while the side panel's survey does not. Prefer that, then the body.
+            let asked_in_url = collections
+                .iter()
+                .filter_map(|(index, (score, _, html, _))| {
+                    let url = request_urls.get(*index)?;
+                    let low = url.to_ascii_lowercase();
+                    (*score >= 180 && terms.iter().any(|term| low.contains(term.as_str())))
+                        .then(|| (*score, html.clone()))
+                })
+                .max_by_key(|(score, _)| *score)
+                .map(|(_, html)| html);
+            match asked_in_url {
+                Some(html) => html,
+                None => {
+                    let asked = collections
+                        .iter()
+                        .filter(|(_, (score, _, html, _))| *score >= 180 && mentions(html))
+                        .max_by_key(|(_, (score, _, _, _))| *score);
+                    match asked {
+                        Some((_, (_, _, html, _))) => html.clone(),
+                        None if mentions(&primary_html) => primary_html,
+                        None => return None,
+                    }
+                }
+            }
+        }
+    };
+    let section_html = if terms.is_empty() && combined_sections.len() > 1 {
         combined_sections.join("\n")
     } else {
         primary_html
@@ -113,6 +193,45 @@ pub fn fuse_dom_and_transcript(
         combined_title
     };
     build_fused(dom_html, page_url, &final_title, &section_html, note)
+}
+
+/// The words a search URL asks about: values of search-query parameters only,
+/// split into words of three characters or more, lowercased. Tracking, paging,
+/// and market parameters (`utm_*`, `intl`, `ref`, `page`, `sort`) are ignored
+/// so non-search SPAs keep entity/OpenAPI/fragment synthesis.
+fn url_terms(page_url: &str) -> Vec<String> {
+    const QUERY_KEYS: &[&str] = &[
+        "q",
+        "query",
+        "keyword",
+        "keywords",
+        "search",
+        "searchterm",
+        "search_query",
+        "term",
+        "terms",
+        "st",
+        "k",
+        "s",
+    ];
+    let Ok(parsed) = url::Url::parse(page_url) else {
+        return Vec::new();
+    };
+    let mut terms: Vec<String> = Vec::new();
+    for (name, value) in parsed.query_pairs() {
+        if !QUERY_KEYS.iter().any(|key| name.eq_ignore_ascii_case(key)) {
+            continue;
+        }
+        for word in value.split(|c: char| !c.is_alphanumeric()) {
+            let word = word.trim().to_ascii_lowercase();
+            if word.chars().count() >= 3 {
+                terms.push(word);
+            }
+        }
+    }
+    terms.sort();
+    terms.dedup();
+    terms
 }
 
 fn build_fused(
@@ -384,6 +503,63 @@ fn synthesize_openapi(json: &Value, source_url: &str) -> Option<(usize, String, 
     ))
 }
 
+/// Do these records carry something a reader reads? A row is information when it
+/// names something *and* says something about it: a sentence, a description, a
+/// link. Form schemas, field enumerations and status lists name their fields and
+/// nothing else — fusing one wraps a page in its own scaffolding, which is how
+/// Target's search page became a list of input types.
+fn records_carry_content(items: &[Value]) -> bool {
+    let mut named = 0usize;
+    let mut substantive = 0usize;
+    for item in items.iter().filter_map(Value::as_object) {
+        // The row inside a one-key wrapper (`{"node": {...}}`).
+        let row = ["node", "item", "attributes", "fields", "entity", "record"]
+            .iter()
+            .find_map(|key| item.get(*key).and_then(Value::as_object))
+            .filter(|inner| {
+                inner.get("title").is_some()
+                    || inner.get("name").is_some()
+                    || inner.get("content").is_some()
+            })
+            .unwrap_or(item);
+        let mut has_name = false;
+        let mut has_substance = false;
+        for value in row.values() {
+            match value {
+                Value::String(text) => {
+                    let text = text.trim();
+                    if text.is_empty() || text.len() > 4_000 {
+                        continue;
+                    }
+                    has_name = true;
+                    // A sentence, a description or a link is content; a bare
+                    // identifier, a colour or a field type is not.
+                    if text.chars().count() >= 24 || text.starts_with("http") {
+                        has_substance = true;
+                    }
+                }
+                Value::Array(inner) => {
+                    let substantial = inner.iter().filter_map(Value::as_str).any(|text| {
+                        text.trim().chars().count() >= 24 || text.trim().starts_with("http")
+                    });
+                    if substantial {
+                        has_substance = true;
+                        has_name = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if has_name {
+            named += 1;
+            if has_substance {
+                substantive += 1;
+            }
+        }
+    }
+    named >= 3 && substantive * 2 >= named
+}
+
 /// Whether a JSON object carries a page: a named field, a nested structure, or
 /// enough prose. A flat map of metrics (a WAF quota reply) does not.
 fn page_like_object(map: &serde_json::Map<String, Value>) -> bool {
@@ -434,18 +610,12 @@ pub fn synthesize_json_payload(
             .iter()
             .filter_map(Value::as_object)
             .any(page_like_object);
-        let text_volume: usize = items
-            .iter()
-            .filter_map(Value::as_object)
-            .flat_map(|item| item.values())
-            .filter_map(Value::as_str)
-            .map(|value| value.trim().chars().count())
-            .sum();
-        let _ = text_volume;
         // A collection is a page through its fields (title/name/description/
         // content), never through its size: five WAF quota rows are still five
-        // rows of ids and counters.
-        if !named {
+        // rows of ids and counters. It is also not a page through its field
+        // *names*: a form schema names its inputs (`textArea`, `select`) and
+        // fuses as scaffolding around a page that is already there.
+        if !named || !records_carry_content(items) {
             return None;
         }
         return render_json_array(items, request_url, page_url);
@@ -477,16 +647,44 @@ pub fn synthesize_json_payload(
 
     // A collection under a name this module does not know is still a page: a
     // wrapper object with an array of records (Bsky's labeler services) renders
-    // like the named wrappers above. Only scalar-only configuration objects are
-    // refused below.
-    for (_key, value) in map {
+    // like the named wrappers above. Skip bare media/ad-gallery strips (such as
+    // Getty/iStock sponsored image arrays) and scalar-only configuration objects.
+    for (key, value) in map {
+        let low_key = key.to_ascii_lowercase();
+        let is_media_key = matches!(
+            low_key.as_str(),
+            "images"
+                | "photos"
+                | "pictures"
+                | "media"
+                | "gallery"
+                | "thumbnails"
+                | "slides"
+                | "banners"
+                | "carousel"
+                | "assets"
+                | "creatives"
+                | "ads"
+                | "sponsored"
+        );
         if let Value::Array(items) = value {
+            if is_media_key
+                && items.iter().filter_map(Value::as_object).all(|obj| {
+                    obj.get("description").is_none()
+                        && obj.get("body").is_none()
+                        && obj.get("content").is_none()
+                        && obj.get("summary").is_none()
+                })
+            {
+                continue;
+            }
             if items.len() >= 3
                 && items.iter().all(Value::is_object)
                 && items
                     .iter()
                     .filter_map(Value::as_object)
                     .any(page_like_object)
+                && records_carry_content(items)
             {
                 if let Some(built) = render_json_array(items, request_url, page_url) {
                     return Some(built);
@@ -526,7 +724,7 @@ pub fn synthesize_json_payload(
                 | "markdown"
                 | "descriptionHtml"
                 | "values_schema"
-                | " security_report"
+                | "security_report"
         ) {
             continue;
         }
@@ -1167,5 +1365,56 @@ mod tests {
         assert_eq!(title, "kube-prometheus");
         assert!(chars >= 200);
         assert!(html.contains("93.3.1"));
+    }
+
+    #[test]
+    fn non_search_query_params_preserve_entity_fusion_and_search_urls_drop_unrelated_widgets() {
+        let empty_dom =
+            "<html><head><title>App</title></head><body><div id=\"root\"></div></body></html>";
+        let entity = serde_json::json!({
+            "name": "tokio",
+            "version": "1.50.0",
+            "description": "An event-driven, non-blocking I/O platform for writing asynchronous applications with Rust.",
+            "readme": "Tokio is an asynchronous runtime for the Rust programming language providing building blocks for reliable network apps. ".repeat(3)
+        })
+        .to_string();
+        let entries = vec![transcript_entry(
+            "https://api.example.com/pkg/tokio",
+            &entity,
+        )];
+
+        // Non-search tracking/market query params must NOT break Entity JSON fusion.
+        let fused = fuse_dom_and_transcript(
+            empty_dom,
+            "https://example.com/pkg/tokio?utm_source=hn&intl=nosplash",
+            &entries,
+        )
+        .expect("entity fusion survives tracking params");
+        assert!(fused.html.contains("asynchronous runtime"));
+
+        // On an actual search URL (?q=headphones), unrelated high-scoring side-panel
+        // collections must not be mixed back in via combined_sections.
+        let stores = r#"{"items":[
+            {"title":"Downtown Store Location","description":"Open daily 8am to 10pm with curbside pickup and pharmacy services","url":"/store/1"},
+            {"title":"Northside Store Location","description":"Open daily 8am to 10pm with optical center and bakery department","url":"/store/2"},
+            {"title":"Westside Store Location","description":"Open daily 8am to 10pm with electronics counter and photo center","url":"/store/3"}
+        ]}"#;
+        let products = r#"{"items":[
+            {"title":"Sony Wireless Headphones","description":"Noise cancelling over-ear Bluetooth headphones with 30-hour battery life","url":"/p/1"},
+            {"title":"Bose QuietComfort Headphones","description":"Lightweight wireless headphones with custom sound modes and clear calls","url":"/p/2"},
+            {"title":"Sennheiser Studio Headphones","description":"Open-back audiophile headphones engineered for reference studio monitoring","url":"/p/3"}
+        ]}"#;
+        let search_entries = vec![
+            transcript_entry("https://api.example.com/stores/nearby", stores),
+            transcript_entry("https://api.example.com/search?q=headphones", products),
+        ];
+        let fused_search = fuse_dom_and_transcript(
+            empty_dom,
+            "https://example.com/search?q=headphones&intl=nosplash",
+            &search_entries,
+        )
+        .expect("search fusion picks product list");
+        assert!(fused_search.html.contains("Sony Wireless Headphones"));
+        assert!(!fused_search.html.contains("Downtown Store Location"));
     }
 }

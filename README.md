@@ -24,6 +24,7 @@
   <a href="#see-it-in-action">Demo</a> ·
   <a href="#start-here">Install</a> ·
   <a href="#four-tools-one-process">Tools</a> ·
+  <a href="#configuration-and-upkeep">Settings</a> ·
   <a href="#under-the-hood">Design</a> ·
   <a href="#donsetch-vs-firecrawl-cloud">Comparison</a> ·
   <a href="#proxies-without-the-guesswork">Proxies</a> ·
@@ -34,7 +35,7 @@
 
 Find a source, read the useful part, follow a link, check a claim. DonSeTch gives agents that web loop over MCP or from your terminal, with about 2,000 tokens of tool schemas.
 
-**Page reads launch no browser.** Real client profiles, learned routes, and embedded V8 handle the fetch. Chromium is used separately for screenshots. Search needs no model download.
+**Page reads launch no browser by default.** Real client profiles, learned routes, and embedded V8 handle the fetch, and search never needs a model download or a browser. When a site answers the local engine with nothing but a wall or an empty shell, one owned [Bladebro](https://github.com/dondai44423/bladebro) browser renders that page once and the result is judged exactly like any other read — a rendered challenge page is still a wall. `donsetch browser off` keeps the local engine as the whole system.
 
 ## See it in action
 
@@ -48,27 +49,56 @@ https://github.com/user-attachments/assets/8762aaec-8553-4ebb-8a2a-0eb56bc3adf4
 
 ```bash
 npm install -g donsetch
-donsetch doctor
+donsetch setup
 ```
 
-The first `donsetch` command downloads a SHA256-verified release binary. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
+The first `donsetch` command downloads a SHA256-verified release binary (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
 
-<details>
-<summary>Homebrew, Pi, DeepSeek Harness, or build from source</summary>
-
-| Install | Command |
+| Platform / Agent | Install or connect |
 |---|---|
-| Homebrew · macOS/Linux | `brew tap dondai44423/donsetch && brew install donsetch` |
-| Pi native extension | `pi install npm:donsetch` |
-| DeepSeek Harness plugin | `dsh plugin --profile web add github:dondai44423/donsetch-dsh` |
+| **Interactive Agent Setup** *(all supported agents)* | `donsetch setup` *(or `donsetch settings server`)* |
+| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch setup connect hermes` |
+| **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch setup connect opencode` |
+| **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch setup connect omp` |
+| **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch setup connect pi`)* |
+| **Claude Code (CLI)** *(`~/.claude.json`)* | `donsetch setup connect claude-code` |
+| **Claude Desktop (App)** *(macOS / Windows incl. Store MSIX / Linux)* | `donsetch setup connect claude-desktop` |
+| **Codex (CLI & Desktop App)** *(`~/.codex/config.toml`)* | `donsetch setup connect codex` |
+| **DeepSeek Harness** *(native plugin)* | `dsh plugin --profile web add github:dondai44423/donsetch-dsh` |
+| **Homebrew** *(macOS / Linux)* | `brew tap dondai44423/donsetch && brew install donsetch` |
+| **Docker** *(GHCR, amd64/arm64)* | `docker run -i --rm --init ghcr.io/dondai44423/donsetch:latest` |
 
-Pi and dsh register native tools. For source builds, platform requirements, Docker, or installer troubleshooting, see the [setup guide](docs/setup.md).
-
-</details>
+Pi and DeepSeek Harness register native tools directly. For source builds, platform matrix, Docker HTTP mode, or installer troubleshooting, see the [setup guide](docs/setup.md).
 
 ### 2. Connect your agent
 
-Add this to your MCP client's server configuration, then restart the client:
+#### Automatic setup *(recommended)*
+
+Run **`donsetch setup`** in your terminal to open the interactive setup UI: pick your AI agent with arrow keys and press `Enter` to review and confirm changes before anything is written (`Space` does nothing, customized entries show an old/new diff and what would be lost, identical entries are a no-op, and every existing file is backed up to `<name>.donsetch-backup-<timestamp>` first), or press `t` to run a live MCP handshake self-test.
+
+Or connect in a single non-interactive command (works on Linux, macOS, and Windows):
+
+```bash
+donsetch setup connect hermes          # Hermes Agent (~/.hermes/config.yaml)
+donsetch setup connect opencode        # OpenCode (auto-detects v1 / v2 opencode.json)
+donsetch setup connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
+donsetch setup connect pi              # Pi (native extension)
+donsetch setup connect claude-code     # Claude Code CLI (~/.claude.json)
+donsetch setup connect claude-desktop  # Claude Desktop app (incl. Windows Store MSIX)
+donsetch setup connect codex           # Codex CLI & Desktop app (~/.codex/config.toml)
+donsetch setup connect cursor          # Cursor (~/.cursor/mcp.json)
+donsetch setup connect all             # Auto-connect every detected agent on this machine
+```
+
+Useful flags: `--replace` / `--force` (overwrite a customized existing `donsetch` entry — without this, differing entries are left untouched with a full old/new diff and non-zero exit), `--project` (write workspace-local config instead of global), `--npx` (use `npx -y donsetch` with no global install), `--dry-run` (preview before writing), `donsetch setup remove <agent>` (clean uninstall with backup), `donsetch setup status` (see what is detected and connected), and `donsetch setup test` (verify live JSON-RPC handshake and all 4 tools). Restart your agent after connecting.
+
+*(`donsetch mcp` always starts the MCP server daemon — never the config editor. When started directly in a terminal, it prints a one-line hint pointing to `donsetch setup` on stderr and keeps serving on stdio.)*
+
+#### Manual setup *(any MCP client)*
+
+Prefer to edit your config by hand or using another MCP host? Run **`donsetch setup snippet [agent]`** to print a ready-to-paste block with your binary's exact path, or paste one of the blocks below and restart your client:
+
+**Standard MCP JSON** *(Claude Code, Claude Desktop, Oh My Pi, Cursor, VS Code, Windsurf, `.mcp.json`)*:
 
 ```json
 {
@@ -81,7 +111,39 @@ Add this to your MCP client's server configuration, then restart the client:
 }
 ```
 
-Works with Claude Code, Cursor, OpenCode, and other MCP clients. Configuration formats vary; `donsetch doctor --mcp` prints registration examples using the binary's absolute path. `--supervised` restarts the stdio daemon after a crash.
+**Hermes Agent** (`~/.hermes/config.yaml`):
+
+```yaml
+mcp_servers:
+  donsetch:
+    command: "donsetch"
+    args: ["mcp", "--supervised"]
+```
+
+**OpenCode** (`~/.config/opencode/opencode.json`):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "donsetch": {
+        "type": "local",
+        "command": ["donsetch", "mcp", "--supervised"]
+      }
+    }
+  }
+}
+```
+
+**Codex CLI & Desktop App** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.donsetch]
+command = "donsetch"
+args = ["mcp", "--supervised"]
+```
+
+`--supervised` restarts the stdio daemon automatically after a crash. On macOS/Windows desktop apps whose GUI `PATH` does not include npm/Homebrew bin folders, `donsetch setup` pins the binary's full path automatically (or pass `"command": "npx", "args": ["-y", "donsetch", "mcp", "--supervised"]`).
 
 Need an HTTP endpoint? Run `donsetch mcp --http --port 8765` and connect to `http://localhost:8765/mcp`. [HTTP setup and authentication →](docs/setup.md#http-transport)
 
@@ -97,6 +159,9 @@ donsetch fetch https://docs.python.org/3/library/asyncio-task.html \
 
 # Map a documentation site.
 donsetch crawl https://docs.python.org/3/ --mode map --topic asyncio
+
+# Configure everything interactively (toggles, sliders, keys, proxies, rules).
+donsetch settings
 ```
 
 The CLI and MCP tools use the same engine. No account setup sits between install and first use.
@@ -109,12 +174,15 @@ The CLI and MCP tools use the same engine. No account setup sits between install
 
 | Tool | Use it for | Useful controls |
 |---|---|---|
-| `web_fetch` | Pages, PDFs, structured site records, or up to 12 URLs at once | `must_contain`, `focus`, `toc`, `section`, `since_last` |
+| `web_fetch` | Pages, PDFs, YouTube videos, structured site records, or up to 12 URLs at once | `must_contain`, `focus`, `toc`, `section`, `transcript`, `since_last` |
 | `web_search` | Ranked sources and evidence snippets, keyless by default | `intent`, `lang`, `max_results`, `read` |
 | `web_crawl` | A site model, a plan, or a bounded crawl with a digest and resumable job | `mode`, `focus`, `max_pages`, `job`, `handle` |
 | `web_screenshot` | A rendered PNG through an installed Chromium-family browser | `full_page`, `wait_ms`, `deadline_ms` |
 
 Your agent chooses what to read next. DonSeTch supplies the tools.
+
+> [!NOTE]
+> **What to expect from keyless local search:** Public search engines rate-limit aggressively, so some engines will go into cooldown or fail temporarily after use and need time to recover. Don't expect every engine to work without issues on every run—that's normal. Because DonSeTch spreads queries across multiple engines and routes around cooled-down ones, local search still produces usable results most of the time, which is enough for nearly all day-to-day work. If you run heavy, continuous research sessions, every local engine can end up rate-limited or in cooldown at once; for that workload, configure an [optional search provider / self-hosted SearXNG](#optional-keys) or a [proxy pool](#proxies-without-the-guesswork) (both available in `donsetch settings`).
 
 ### Read less. Keep the evidence.
 
@@ -127,6 +195,7 @@ Every view works over the extracted source, including PDFs and site adapters. Yo
 | “What's in this document?” | `toc` | Headings and section IDs, without the body. |
 | “Read that part.” | `section` | One section and its subsections. |
 | “What changed?” | `since_last` | Changes against your stored previous read, or `unchanged`. |
+| “Read the video transcript.” | `transcript` | Opt-in YouTube captions (`true` or lang code); off by default to save tokens, searchable by `focus` and `must_contain`. |
 | “Keep going.” | `offset` | Continue at the returned `next_offset`. |
 
 ```bash
@@ -143,6 +212,8 @@ Amounts match by value: `15M` can find `EUR 15 000 000`. An unread portion makes
 <img src="assets/readme/fetch-route.svg" alt="Fetch flow: check cache, make a request with a coherent identity, classify the response, use a native interface or bounded V8 when needed, verify content, and remember successful routes. Mined requests replay over HTTP on later visits. Screenshots use a separate browser path." width="100%">
 
 [Open the route map at full size →](assets/readme/fetch-route.svg)
+
+When the local engine honestly cannot read a page — a challenge it cannot mint, a shell that never hydrates — tier 2 renders that one page in an owned [Bladebro](https://github.com/dondai44423/bladebro) browser and feeds the resulting DOM through the same extractor, wall detector and content contract. The browser never gets the final word: a rendered challenge page is still a wall, and a short rendered page is content. The rendered page is then kept with its age, so the next read of that URL costs milliseconds instead of another browser; and what the render proves — the browser's cookie jar, the page's own request contract — is kept only where a local read proves it again, so a site that needed one render stops needing it. A host whose renders never carry content stops being escalated at all. Your agent sees one tool either way — the answer says which transport served it (`browser:lane0`, `browser:cache`) and carries the escalation trace.
 
 **The client stays consistent.** TLS, HTTP/2, headers, hints, and cookies belong to one identity. A clearance is spent by the identity that earned it. Successful identities and routes are learned per site.
 
@@ -226,7 +297,7 @@ donsetch keys default local           # Keyless first; paid search as fallback.
 
 To use a provider for search first, run `donsetch keys default tavily` (or your chosen provider), then restart MCP. Search queries go to that service; fetch and crawl keep their local engine. An explicit search `lang` uses the keyless path instead. The comparison above tested keyless search only.
 
-Native search providers: Tavily, Exa, Serper, SerpApi, SerpBase, Brave Search, TinyFish, Parallel, and Bright Data. Other providers can use the [executable plugin interface](docs/tools.md#search-plugins).
+Native search providers: Tavily, Exa, Serper, SerpApi, SerpBase, Brave Search, TinyFish, Parallel, Bright Data, and direct HTTP self-hosted [SearXNG / Degoog](docs/tools.md#self-hosted-searxng--degoog) (`search.searxng_url` / `DONSETCH_SEARCH__SEARXNG_URL`). Other providers can use the [executable plugin interface](docs/tools.md#search-plugins).
 
 Bright Data uses separate zones for SERP search and Web Unlocker:
 
@@ -242,10 +313,11 @@ Unlocker runs after a local wall, only with a configured key. Attempts can cost 
 | Situation | What happens |
 |---|---|
 | A page requires login | `wall.auth`. No sign-in, imported browser cookies, or stored login credentials. |
-| A human challenge remains | A named wall. No local hCaptcha, reCAPTCHA, Turnstile, or press-and-hold solver. An optional Unlocker may help. |
+| A page answers only a real browser | Tier 2 renders it once in the bundled native Bladebro browser (installed automatically with DonSeTch), judges the DOM like any other read, and keeps the page with its age so the next read is cheap. `donsetch browser off` disables it. |
+| A human challenge remains | A named wall. donsetch runs no local hCaptcha, reCAPTCHA, Turnstile, or press-and-hold solver; the browser lane is a real browser and may clear a one-click check on its own, and a page that still shows a wall is reported as one. An optional Unlocker may help. |
 | Content needs layout or canvas | The fetch stays a declared shell if the program cannot produce readable content. Use a screenshot for pixels. |
 | A read hits its size or time limit | Partial content or a named failure, with continuation information when available. |
-| Search sources refuse the request | Source status and an empty or degraded answer. No invented results. |
+| Local search engines rate-limit or cool down | Remaining healthy engines still cover most everyday queries; heavy research bursts can cool down every local engine at once, requiring an [optional search provider](#optional-keys) or [proxy pool](#proxies-without-the-guesswork). No invented results. |
 | You repeatedly harvest a defended site | Pacing helps; IP bans can still happen. This tool is for research, not bulk collection. |
 
 For signed-in browsing or long, human-paced sessions, use a real browser driver such as [Bladebro](https://github.com/dondai44423/bladebro).
@@ -254,13 +326,30 @@ Local processing still makes requests to the sites you ask for. Optional provide
 
 ## Configuration and upkeep
 
+### Interactive Settings Control Center
+
+Run **`donsetch settings`** (alias `donsetch setting`, or jump straight to a tab with `donsetch settings browser`, `donsetch settings proxies`, etc.) to configure and manage every part of DonSeTch in an interactive terminal UI — no memorizing CLI flags or TOML keys:
+
+- **8 tabbed views** (`1`–`8` / `Tab`) with live cross-tab search (`/`): **Search** (slow-network sequential mode, wave size, timeouts, keyless sources, SearXNG, plus one-click **Reset Search Engine Health & Backoff**), **Fetch** (PDF, OCR threads/idle unload, DNS, plus **Clear Fetch Page Cache** keeping cookies), **Providers** (add/remove/reset BYOK keys, switch default provider, register custom search plugins), **Proxies** (routing toggles, add/remove pool proxies, live latency/exit-IP probe, and **Reset Burned Proxy & Direct Health**), **Browser** (live **Browser Controls & Lanes** — warm/stop lanes, install Bladebro, bulk resets — plus **Learned Hosts** showing per-host cookies, replay contracts, cached renders, and a 3-choice selective reset menu, alongside tier-2/Chromium/CDP/TLS knobs), **Server** (one-click MCP agent connect, HTTP, auth), **Rules** (add/toggle/delete host rules + live URL tester), and **Presets** (one-click `Slow / High-RTT Network`, `Low-Memory MCP`, `Classic Web Engines Only`, `Balanced Default`).
+- Every write validates against the full config schema before atomically updating `donsetch.toml` (preserving your comments) with `0600` permissions. Scriptable CLI equivalents remain available for agents and automation.
+
 ```bash
-donsetch config show                  # Values and where they came from.
-donsetch config show --markdown       # Every supported setting.
-donsetch doctor --deep                # Live network and provider checks.
-donsetch status                       # Version, keys, proxies, and cache.
-donsetch update                       # Update from GitHub Releases.
-donsetch rollback                     # Restore the previous version.
+donsetch settings [tab]                       # Open the interactive terminal Settings TUI (e.g. `donsetch settings browser`).
+donsetch settings preset slow-network        # One-command slow-link preset (sequential + 15s timeout).
+donsetch settings set search.sequential true # Scriptable update for agents & automation.
+donsetch settings list --modified            # Inspect non-default settings (--json supported).
+donsetch browser manage                      # Open the interactive Browser TUI (lanes, learned hosts, cookies, selective reset).
+donsetch browser status                      # Tier 2: the switch, the lanes, and what renders learned.
+donsetch browser install                     # Install or refresh the native Bladebro companion (--force).
+donsetch browser off                         # Never start a browser for a fetch (on by default).
+donsetch browser harvest off                 # Speed-only mode: skip background state harvest (auto by default).
+donsetch browser warm                        # Start a lane now, so the next escalation is fast.
+donsetch browser reset [host]                # Reset browser state (prompts safely on TTY; flags: --contracts, --keep-cookies, --yes, -i).
+donsetch config show                         # Values and where each layer came from.
+donsetch doctor --deep                       # Live network, browser, and provider checks.
+donsetch status                              # Version, keys, proxies, and cache.
+donsetch update                              # Update from GitHub Releases.
+donsetch rollback                            # Restore the previous version.
 ```
 
 Settings live in `donsetch.toml`. Precedence: defaults → legacy environment → config file → `DONSETCH_<SECTION>__<KEY>`. Unknown keys and invalid values fail clearly.

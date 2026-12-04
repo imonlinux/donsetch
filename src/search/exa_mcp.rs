@@ -53,7 +53,9 @@ fn request_proxy(
 }
 
 fn http_client(proxy: Option<&crate::egress::proxy::Proxy>) -> Result<HttpClient, String> {
-    let route_key = proxy.map(|p| p.id()).unwrap_or_else(|| "direct".into());
+    let route_key = proxy
+        .map(|p| p.connection_key())
+        .unwrap_or_else(|| "direct".into());
     if let Some(existing) = HTTP
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -65,7 +67,7 @@ fn http_client(proxy: Option<&crate::egress::proxy::Proxy>) -> Result<HttpClient
     let mut builder = crate::egress::trust::with_trusted_roots(HttpClient::builder())
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(3))
+        .connect_timeout(super::search_connect_timeout())
         .pool_max_idle_per_host(2)
         .no_proxy();
     if let Some(proxy) = proxy {

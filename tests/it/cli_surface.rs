@@ -110,6 +110,10 @@ fn an_unknown_flag_is_refused_not_ignored() {
 
     for args in [
         vec!["status", "--bogus"],
+        vec!["browser", "--bogus"],
+        vec!["browser", "status", "--bogus"],
+        vec!["browser", "install", "--bogus"],
+        vec!["browser", "on", "--json"],
         vec!["proxy", "list", "--json"],
         vec!["keys", "list", "--json"],
         vec!["adapters", "--json"],
@@ -209,10 +213,12 @@ fn status_browser_warning_names_only_what_uses_the_browser() {
 fn the_two_help_routes_cannot_drift() {
     let sb = Sandbox::new("help-routes");
     for cmd in [
+        "settings",
         "proxy",
         "keys",
         "status",
         "doctor",
+        "browser",
         "adapters",
         "rules",
         "search-bench",
@@ -222,6 +228,7 @@ fn the_two_help_routes_cannot_drift() {
         "stop",
         "config",
         "mcp",
+        "setup",
         "tools",
     ] {
         let routed = sb.run(&["help", cmd]);
@@ -376,4 +383,344 @@ fn mcp_response_mode_reports_the_installed_source() {
     assert!(stdout(&cfg).contains("| `text_only` | bool | true |"));
     let legacy = sb.run(&["config", "show", "--legacy"]);
     assert!(!stdout(&legacy).contains("cut at v4"));
+}
+
+#[test]
+fn settings_cli_set_get_reset_preset_list_and_alias_work_end_to_end() {
+    let sb = Sandbox::new("settings-cli");
+
+    // Non-TTY `donsetch settings` and `donsetch setting` print a clean summary.
+    let summary = sb.run(&["settings"]);
+    assert!(summary.status.success(), "{}", stderr(&summary));
+    assert!(
+        stdout(&summary).contains("Settings"),
+        "{}",
+        stdout(&summary)
+    );
+
+    let alias = sb.run(&["setting", "path"]);
+    assert!(alias.status.success(), "{}", stderr(&alias));
+    assert_eq!(
+        stdout(&alias).trim(),
+        sb.root.join("donsetch.toml").display().to_string()
+    );
+
+    // `settings set` / `settings get` / `settings reset` roundtrip on #478 knobs.
+    let set_seq = sb.run(&["settings", "set", "search.sequential", "true"]);
+    assert!(set_seq.status.success(), "{}", stderr(&set_seq));
+    let set_wave = sb.run(&["settings", "set", "search.wave_size", "1"]);
+    assert!(set_wave.status.success(), "{}", stderr(&set_wave));
+
+    let got = sb.run(&["settings", "get", "search.sequential", "--json"]);
+    assert!(got.status.success(), "{}", stderr(&got));
+    let doc: serde_json::Value = serde_json::from_str(stdout(&got).trim()).unwrap();
+    assert_eq!(doc["key"], "search.sequential");
+    assert_eq!(doc["value"], "on");
+    assert!(doc["origin"].as_str().unwrap().starts_with("file:"));
+
+    // Invalid range is refused cleanly.
+    let bad = sb.run(&["settings", "set", "search.wave_size", "99"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(stderr(&bad).contains("out of range"), "{}", stderr(&bad));
+
+    // `settings list --modified --json` returns the modified knobs without ANSI.
+    let list = sb.run(&["settings", "list", "--modified", "--json"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    assert!(!stdout(&list).contains('\u{1b}'));
+    let ldoc: serde_json::Value = serde_json::from_str(stdout(&list).trim()).unwrap();
+    let keys: Vec<&str> = ldoc["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["key"].as_str())
+        .collect();
+    assert!(keys.contains(&"search.sequential"), "{keys:?}");
+    assert!(keys.contains(&"search.wave_size"), "{keys:?}");
+
+    // `settings preset slow-network` writes sequential + wave_size=1 + timeout_ms=15000.
+    let preset = sb.run(&["settings", "preset", "slow-network", "--json"]);
+    assert!(preset.status.success(), "{}", stderr(&preset));
+    let got_t = sb.run(&["settings", "get", "search.timeout_ms", "--json"]);
+    let tdoc: serde_json::Value = serde_json::from_str(stdout(&got_t).trim()).unwrap();
+    assert_eq!(tdoc["value"], "15000 ms");
+
+    // `settings reset` restores default.
+    let reset = sb.run(&["settings", "reset", "search.sequential"]);
+    assert!(reset.status.success(), "{}", stderr(&reset));
+    let after = sb.run(&["settings", "get", "search.sequential", "--json"]);
+    let adoc: serde_json::Value = serde_json::from_str(stdout(&after).trim()).unwrap();
+    assert_eq!(adoc["value"], "off");
+    assert_eq!(adoc["origin"], "default");
+
+    // Unknown subcommand & unknown flag are refused.
+    let unk_sub = sb.run(&["settings", "frobnicate"]);
+    assert_eq!(unk_sub.status.code(), Some(1));
+    let unk_flag = sb.run(&["settings", "list", "--bogus"]);
+    assert_eq!(unk_flag.status.code(), Some(1));
+}
+
+#[test]
+fn issue_477_search_failure_receipt_reports_byok_census_on_cli() {
+    // Reproduces Cases A, B, C, E from #477 deterministically using a dead
+    // loopback proxy port so no live network traffic is needed.
+    let dead_env: &[(&str, &str)] = &[
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("DONSETCH_SEARCH__TIMEOUT_MS", "1000"),
+    ];
+
+    // Case B: BYOK-first configured (`parallel` default, `tavily` key), explicit `--lang fr`.
+    let sb_b = Sandbox::new("i477-case-b");
+    std::fs::write(
+        sb_b.root.join("cache").join("byok-keys.json"),
+        r#"{"default":"parallel","providers":[{"name":"tavily","keys":[{"key":"tvly-dev-dummy0000000000000000000000","state":"active","ts":0}]}]}"#,
+    )
+    .unwrap();
+    let out_b = sb_b.run_with(
+        &["search", "rapport cuir France", "--lang", "fr", "--json"],
+        dead_env,
+    );
+    assert_eq!(out_b.status.code(), Some(2), "{}", stderr(&out_b));
+    let doc_b: serde_json::Value = serde_json::from_str(stdout(&out_b).trim())
+        .unwrap_or_else(|e| panic!("invalid json ({e}): {}", stdout(&out_b)));
+    assert_eq!(doc_b["meta"]["sources"][0]["id"], "byok", "{doc_b}");
+    assert_eq!(
+        doc_b["meta"]["sources"][0]["status"], "skipped: explicit lang",
+        "{doc_b}"
+    );
+    assert_eq!(doc_b["meta"]["sources"][0]["state"], "not asked", "{doc_b}");
+    assert!(
+        !doc_b["meta"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("donsetch keys add"),
+        "Case B must not tell caller to add a key: {doc_b}"
+    );
+    assert!(
+        doc_b["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("byok skipped: explicit lang"),
+        "{doc_b}"
+    );
+
+    // Case E: BYOK-first configured, no `--lang` (provider attempted and failed).
+    let sb_e = Sandbox::new("i477-case-e");
+    std::fs::write(
+        sb_e.root.join("cache").join("byok-keys.json"),
+        r#"{"default":"parallel","providers":[{"name":"tavily","keys":[{"key":"tvly-dev-dummy0000000000000000000000","state":"active","ts":0}]}]}"#,
+    )
+    .unwrap();
+    let out_e = sb_e.run_with(&["search", "rapport cuir France", "--json"], dead_env);
+    assert_eq!(out_e.status.code(), Some(2), "{}", stderr(&out_e));
+    let doc_e: serde_json::Value = serde_json::from_str(stdout(&out_e).trim())
+        .unwrap_or_else(|e| panic!("invalid json ({e}): {}", stdout(&out_e)));
+    assert_eq!(doc_e["meta"]["sources"][0]["id"], "byok", "{doc_e}");
+    assert_eq!(doc_e["meta"]["sources"][0]["state"], "failed", "{doc_e}");
+    assert!(
+        doc_e["meta"]["sources"][0]["status"]
+            .as_str()
+            .unwrap()
+            .contains("tavily"),
+        "{doc_e}"
+    );
+    assert_eq!(doc_e["meta"]["escalation"][0]["stage"], "byok", "{doc_e}");
+    assert!(
+        !doc_e["meta"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("donsetch keys add"),
+        "Case E must not tell caller to add a key: {doc_e}"
+    );
+
+    // Case A: no key configured keeps the clean unconfigured envelope.
+    let sb_a = Sandbox::new("i477-case-a");
+    let out_a = sb_a.run_with(
+        &["search", "rapport cuir France", "--lang", "fr", "--json"],
+        dead_env,
+    );
+    assert_eq!(out_a.status.code(), Some(2), "{}", stderr(&out_a));
+    let doc_a: serde_json::Value = serde_json::from_str(stdout(&out_a).trim()).unwrap();
+    assert!(doc_a["meta"].get("sources").is_none(), "{doc_a}");
+    assert!(
+        doc_a["meta"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("donsetch keys add"),
+        "Case A should still recommend adding a key: {doc_a}"
+    );
+}
+
+#[test]
+fn browser_harvest_cli_toggles_and_documents_tradeoff() {
+    let sb = Sandbox::new("browser-harvest-cli");
+    // Default status reports harvest=auto and explains what disabling gains/loses.
+    let st = sb.run(&["browser", "harvest"]);
+    assert_eq!(st.status.code(), Some(0), "{}", stderr(&st));
+    let st_out = stdout(&st);
+    assert!(st_out.contains("auto"), "{st_out}");
+    assert!(st_out.contains("off gains"), "{st_out}");
+    assert!(st_out.contains("off loses"), "{st_out}");
+
+    // Toggle off -> writes harvest = "off" to toml and surfaces in --json.
+    let off = sb.run(&["browser", "harvest", "off"]);
+    assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
+    assert!(stdout(&off).contains("gains"), "{}", stdout(&off));
+    assert!(stdout(&off).contains("loses"), "{}", stdout(&off));
+
+    let j_off = sb.run(&["browser", "--json"]);
+    assert_eq!(j_off.status.code(), Some(0), "{}", stderr(&j_off));
+    let parsed_off: serde_json::Value = serde_json::from_str(stdout(&j_off).trim()).unwrap();
+    assert_eq!(parsed_off["harvest"], "off", "{parsed_off}");
+
+    // Toggle back on -> writes harvest = "auto" and surfaces in --json.
+    let on = sb.run(&["browser", "harvest", "on"]);
+    assert_eq!(on.status.code(), Some(0), "{}", stderr(&on));
+    let j_on = sb.run(&["browser", "--json"]);
+    assert_eq!(j_on.status.code(), Some(0), "{}", stderr(&j_on));
+    let parsed_on: serde_json::Value = serde_json::from_str(stdout(&j_on).trim()).unwrap();
+    assert_eq!(parsed_on["harvest"], "auto", "{parsed_on}");
+
+    // Invalid sub-argument is refused cleanly with exit 1.
+    let bad = sb.run(&["browser", "harvest", "maybe"]);
+    assert_eq!(bad.status.code(), Some(1), "{}", stdout(&bad));
+
+    // Surgical single-host browser reset works cleanly and leaves lanes warm.
+    let reset_host = sb.run(&["browser", "reset", "https://example.com/path"]);
+    assert_eq!(reset_host.status.code(), Some(0), "{}", stderr(&reset_host));
+    let rh_out = stdout(&reset_host);
+    assert!(rh_out.contains("example.com"), "{rh_out}");
+    assert!(rh_out.contains("kept warm"), "{rh_out}");
+}
+
+#[test]
+fn subcommand_help_flags_never_execute_destructive_actions() {
+    let sb = Sandbox::new("subcmd-help-safety");
+    for argv in [
+        &["keys", "clear", "--help"][..],
+        &["proxy", "clear", "--help"][..],
+        &["settings", "reset", "--help"][..],
+        &["setup", "connect", "--help"][..],
+        &["setup", "remove", "-h"][..],
+        &["mcp", "--http", "--help"][..],
+        &["mcp", "--supervised", "-h"][..],
+    ] {
+        let out = sb.run(argv);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "help flag on {argv:?} must exit 0, stderr={}",
+            stderr(&out)
+        );
+        assert!(
+            !stdout(&out).trim().is_empty(),
+            "help flag on {argv:?} must print help text"
+        );
+    }
+}
+
+#[test]
+fn setup_connect_replace_guard_backups_and_deprecated_mcp_aliases() {
+    let sb = Sandbox::new("setup-safety");
+    let fake_home = sb.root.join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let claude_json = fake_home.join(".claude.json");
+    let initial = r#"{
+  "mcpServers": {
+    "donsetch": {
+      "type": "stdio",
+      "command": "/stable/donsetch",
+      "args": ["mcp", "--supervised"],
+      "env": {
+        "DONSETCH_CACHE_DIR": "/stable/cache"
+      }
+    }
+  }
+}
+"#;
+    std::fs::write(&claude_json, initial).unwrap();
+
+    let env = [
+        ("HOME", fake_home.to_str().unwrap()),
+        ("USERPROFILE", fake_home.to_str().unwrap()),
+        ("CLAUDE_CONFIG_DIR", fake_home.to_str().unwrap()),
+    ];
+
+    // 1. Without --replace: exits non-zero, prints diff, leaves file untouched with zero backups.
+    let conflict = sb.run_with(
+        &[
+            "setup",
+            "connect",
+            "claude-code",
+            "--command",
+            "/new/donsetch5",
+        ],
+        &env,
+    );
+    assert_eq!(conflict.status.code(), Some(1), "conflict must exit 1");
+    let err_txt = stderr(&conflict);
+    assert!(err_txt.contains("/stable/donsetch"), "{err_txt}");
+    assert!(err_txt.contains("DONSETCH_CACHE_DIR"), "{err_txt}");
+    assert!(err_txt.contains("--replace"), "{err_txt}");
+    assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), initial);
+
+    // 2. With --replace --json: backs up original, writes new entry, returns valid JSON with backup_path.
+    let replaced = sb.run_with(
+        &[
+            "setup",
+            "connect",
+            "claude-code",
+            "--command",
+            "/new/donsetch5",
+            "--replace",
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(
+        replaced.status.code(),
+        Some(0),
+        "replace must exit 0: {}",
+        stderr(&replaced)
+    );
+    let doc: serde_json::Value = serde_json::from_str(stdout(&replaced).trim()).unwrap();
+    assert_eq!(doc["ok"], true, "{doc}");
+    assert_eq!(doc["results"][0]["action"], "replaced", "{doc}");
+    let backup_path = doc["results"][0]["backup_path"]
+        .as_str()
+        .expect("backup_path must be returned");
+    assert_eq!(std::fs::read_to_string(backup_path).unwrap(), initial);
+
+    // 3. Re-running with the same command (no --replace) is a true no-op: exits 0, no new backup.
+    let noop = sb.run_with(
+        &[
+            "setup",
+            "connect",
+            "claude-code",
+            "--command",
+            "/new/donsetch5",
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(noop.status.code(), Some(0), "{}", stderr(&noop));
+    let noop_doc: serde_json::Value = serde_json::from_str(stdout(&noop).trim()).unwrap();
+    assert_eq!(noop_doc["results"][0]["action"], "unchanged", "{noop_doc}");
+    assert!(noop_doc["results"][0].get("backup_path").is_none());
+
+    // 4. `donsetch setup --project` accepts leading flags instead of failing with unknown subcommand.
+    let proj = sb.run_with(&["setup", "--project"], &env);
+    assert_eq!(proj.status.code(), Some(0), "{}", stderr(&proj));
+
+    // 5. Deprecated `donsetch mcp status --json` prints deprecation notice on stderr and pure JSON on stdout.
+    let dep = sb.run_with(&["mcp", "status", "--json"], &env);
+    assert_eq!(dep.status.code(), Some(0), "{}", stderr(&dep));
+    assert!(
+        stderr(&dep).contains("deprecated") && stderr(&dep).contains("donsetch setup status"),
+        "expected deprecation note on stderr, got: {}",
+        stderr(&dep)
+    );
+    let dep_doc: serde_json::Value = serde_json::from_str(stdout(&dep).trim()).unwrap();
+    assert!(dep_doc["harnesses"].is_array(), "{dep_doc}");
 }

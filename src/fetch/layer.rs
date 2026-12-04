@@ -33,6 +33,50 @@ tokio::task_local! {
     /// encounter plans inside it: it starts no attempt that cannot finish and
     /// ends on the best answer it has, instead of being cut off mid-search.
     pub static CALLER_DEADLINE: Instant;
+    /// Optional explicit BCP-47 locale override for the current fetch call
+    /// (from `web_fetch(..., lang=...)`), superseding `[persona] locale`.
+    pub static CALLER_LANG: Option<String>;
+}
+
+/// Format a BCP-47 language/locale tag (e.g. `en-US`, `de-DE`, `fr`) into a
+/// coherent HTTP `Accept-Language` header value. Values that already carry `,`
+/// or `;` are preserved as-is.
+pub(crate) fn format_accept_language(raw: &str) -> Option<String> {
+    let tag = raw.trim().replace('_', "-");
+    if tag.is_empty() {
+        return None;
+    }
+    if tag.contains(',') || tag.contains(';') {
+        return Some(tag);
+    }
+    let primary = tag.split('-').next().unwrap_or(&tag);
+    if primary.eq_ignore_ascii_case(&tag) {
+        if primary.eq_ignore_ascii_case("en") {
+            Some("en-US,en;q=0.9".to_string())
+        } else {
+            Some(format!("{primary},en;q=0.8"))
+        }
+    } else if primary.eq_ignore_ascii_case("en") {
+        Some(format!("{tag},en;q=0.9"))
+    } else {
+        Some(format!("{tag},{primary};q=0.9,en;q=0.8"))
+    }
+}
+
+/// Active locale override for the current task (explicit per-call `lang` first,
+/// else `[persona] locale` from config when non-empty).
+pub(crate) fn active_locale() -> Option<String> {
+    if let Ok(Some(lang)) = CALLER_LANG.try_with(Clone::clone) {
+        let trimmed = lang.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let configured = crate::config::cfg().persona.locale.trim();
+    if !configured.is_empty() {
+        return Some(configured.to_string());
+    }
+    None
 }
 
 /// The longest deadline a caller can set (`deadline_ms` is clamped to it). A
@@ -187,6 +231,10 @@ pub struct OneShot<'a> {
     pub user_agent: Option<&'a str>,
     /// An internal measured portfolio identity for a single challenge retry.
     pub identity: Option<&'static str>,
+    /// The request body; `None` sends none (every GET, and a POST without fields).
+    pub body: Option<&'a [u8]>,
+    /// Force HTTP/1.1 (disables HTTP/2 negotiation, e.g. for Yahoo Search #494).
+    pub http1_only: bool,
 }
 
 impl LayerFetcher {
@@ -267,6 +315,8 @@ impl LayerFetcher {
                         class: RequestClass::Fetch,
                         user_agent: None,
                         identity: None,
+                        body: None,
+                        http1_only: false,
                     })
                     .await
                     .ok()
@@ -305,6 +355,8 @@ impl LayerFetcher {
                     class: RequestClass::Fetch,
                     user_agent: None,
                     identity: None,
+                    body: None,
+                    http1_only: false,
                 }),
             )
             .await;
@@ -322,9 +374,145 @@ impl LayerFetcher {
         }
     }
 
+    /// A copy of what the session has learned so far.
+    pub fn state_snapshot(&self) -> donsetch_fetch::state::State {
+        self.session.state()
+    }
+
+    /// Keep cookies a render harvested, for `(host, identity)`.
+    pub fn learn_cookies(
+        &self,
+        host: &str,
+        identity: &str,
+        cookies: Vec<donsetch_fetch::state::StoredCookie>,
+    ) {
+        self.session.learn_cookies(host, identity, cookies);
+    }
+
+    /// Forget them again: a harvested jar whose proof failed is worse than none.
+    pub fn forget_cookies(&self, host: &str, identity: &str) {
+        self.session.forget_cookies(host, identity);
+    }
+
+    /// Pin the proven identity for `host` so the next local encounter leads with
+    /// the jar that passed its proof.
+    pub fn prefer_identity(&self, host: &str, identity: &str) {
+        self.session.prefer_identity(host, identity);
+    }
+
+    /// Keep a request contract a render mined; the replay path re-checks it on
+    /// every use and drops it on a break.
+    pub fn learn_contract(&self, contract: donsetch_fetch::MinedContract) {
+        self.session.learn_contract(contract);
+    }
+
+    /// True when the session holds a mined request contract matching `(host, url)`.
+    /// Also checks apex/www sibling host so contracts mined after an apex->www
+    /// redirect are still found before `tier2_first` fires the browser.
+    pub fn has_contract_for(&self, host: &str, url: &str) -> bool {
+        if self.session.has_contract_for(host, url) {
+            return true;
+        }
+        if let Some(apex) = host.strip_prefix("www.") {
+            self.session.has_contract_for(apex, url)
+        } else {
+            let www = format!("www.{host}");
+            self.session.has_contract_for(&www, url)
+        }
+    }
+
+    /// Clear all cookies and mined replay contracts for `host` (persisted).
+    pub fn reset_host(&self, host: &str) {
+        self.session.reset_host(host);
+    }
+
+    /// Prove candidate cookies on an isolated worker snapshot (never mutating
+    /// the live shared jar), bounded by `timeout`.
+    pub async fn prove_cookies(
+        &self,
+        url: &str,
+        host: &str,
+        identity: &str,
+        cookies: &[donsetch_fetch::state::StoredCookie],
+        timeout: Duration,
+    ) -> donsetch_fetch::CookieProof {
+        let session = Arc::clone(&self.session);
+        let url = url.to_string();
+        let host = host.to_string();
+        let identity = identity.to_string();
+        let cookies = cookies.to_vec();
+        let allow_private = crate::config::cfg().fetch.allow_private_egress;
+        tokio::task::spawn_blocking(move || {
+            session.prove_cookies(&url, &host, &identity, &cookies, allow_private, timeout)
+        })
+        .await
+        .unwrap_or_else(|_| donsetch_fetch::CookieProof {
+            ok: false,
+            status: 0,
+            final_url: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        })
+    }
+
+    /// Prove a mined contract over plain HTTP against the current cookie jar
+    /// (plus any candidate cookies on the isolated proof worker) before storing
+    /// it, bounded by `timeout`.
+    pub async fn prove_contract(
+        &self,
+        doc_url: &str,
+        contract: &donsetch_fetch::MinedContract,
+        extra_cookies: &[donsetch_fetch::state::StoredCookie],
+        timeout: Duration,
+    ) -> donsetch_fetch::ContractProof {
+        let session = Arc::clone(&self.session);
+        let doc_url = doc_url.to_string();
+        let contract = contract.clone();
+        let extra_cookies = extra_cookies.to_vec();
+        let allow_private = crate::config::cfg().fetch.allow_private_egress;
+        tokio::task::spawn_blocking(move || {
+            session.prove_contract(&doc_url, &contract, &extra_cookies, allow_private, timeout)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// One request exactly as described: no identity search, no page cache, no
     /// engine. The answer is the reply, whatever its status.
     pub async fn once(&self, shot: OneShot<'_>) -> Result<FetchOutcome, FetchError> {
+        self.once_within(shot, ONCE_TIMEOUT).await
+    }
+
+    /// Like [`LayerFetcher::once`], with an explicit request timeout.
+    pub async fn once_within(
+        &self,
+        shot: OneShot<'_>,
+        timeout: Duration,
+    ) -> Result<FetchOutcome, FetchError> {
+        self.once_method_within("GET", shot, timeout).await
+    }
+
+    /// Like [`LayerFetcher::once_within`], with an explicit HTTP method
+    /// (e.g. `"POST"` for same-origin page continuations).
+    pub async fn once_method_within(
+        &self,
+        method: &str,
+        shot: OneShot<'_>,
+        timeout: Duration,
+    ) -> Result<FetchOutcome, FetchError> {
+        self.once_method_within_cookies(method, shot, timeout)
+            .await
+            .map(|(out, _)| out)
+    }
+
+    /// Like [`LayerFetcher::once_method_within`], also returning the unexpired
+    /// `(name, value)` cookies accumulated across redirect hops of this call.
+    pub async fn once_method_within_cookies(
+        &self,
+        method: &str,
+        shot: OneShot<'_>,
+        timeout: Duration,
+    ) -> Result<(FetchOutcome, Vec<(String, String)>), FetchError> {
         if let Some(agent) = shot.user_agent
             && (agent.is_empty()
                 || !agent.is_ascii()
@@ -392,6 +580,7 @@ impl LayerFetcher {
         let refusal: Arc<Mutex<Option<FetchError>>> = Arc::default();
         let cancel = donsetch_fetch::Cancel::new();
         let once = donsetch_fetch::Once {
+            method: (!method.eq_ignore_ascii_case("GET")).then(|| method.to_string()),
             identity: Some(
                 if shot.user_agent.is_some() {
                     LEGACY_IDENTITY
@@ -404,7 +593,8 @@ impl LayerFetcher {
             kind,
             headers,
             cookies: shot.use_jar,
-            timeout: ONCE_TIMEOUT,
+            body: shot.body.map(<[u8]>::to_vec),
+            timeout,
             cap: REQUEST_COUNT.try_with(|_| 3 << 20).ok(),
             policy: donsetch_fetch::Policy {
                 hop: Some(hop_guard(Arc::clone(&refusal), None, direct)),
@@ -414,6 +604,8 @@ impl LayerFetcher {
                 cancel: Some(cancel.clone()),
                 ..donsetch_fetch::Policy::default()
             },
+            allow_private: crate::fetch::guards::private_egress_allowed(),
+            http1_only: shot.http1_only,
             ..donsetch_fetch::Once::new(shot.url)
         };
         let started = Instant::now();
@@ -422,22 +614,26 @@ impl LayerFetcher {
             .await
             .map_err(|raw| refused_or(raw, &refusal))?;
         let verdict = walls::detect(reply.status, &reply.headers, &reply.bytes);
-        Ok(FetchOutcome {
-            route,
-            url: reply.url,
-            status: reply.status,
-            alpn: format!("v5:once:{}", reply.identity),
-            headers: reply.headers,
-            body: reply.bytes,
-            redirects: 0,
-            cache: CacheState::None,
-            used_pool: false,
-            verdict,
-            elapsed: started.elapsed(),
-            verified: false,
-            class: donsetch_fetch::Class::Content,
-            gate: false,
-        })
+        let cookies = reply.cookies;
+        Ok((
+            FetchOutcome {
+                route,
+                url: reply.url,
+                status: reply.status,
+                alpn: format!("v5:once:{}", reply.identity),
+                headers: reply.headers,
+                body: reply.bytes,
+                redirects: 0,
+                cache: CacheState::None,
+                used_pool: false,
+                verdict,
+                elapsed: started.elapsed(),
+                verified: false,
+                class: donsetch_fetch::Class::Content,
+                gate: false,
+            },
+            cookies,
+        ))
     }
 
     /// The names of the cookies any identity holds for `host`.
@@ -522,6 +718,111 @@ pub fn state_path() -> std::path::PathBuf {
     crate::paths::cache_dir().join("v5").join("state.json")
 }
 
+/// Clear persisted v5 cookies and replay contracts for `hosts` safely using
+/// v5's cross-process merge lock (used by `donsetch browser reset [host]`).
+pub fn reset_persisted_hosts(hosts: &[String]) {
+    let _ = reset_persisted_hosts_opts(hosts, false);
+}
+
+/// Clear persisted v5 replay contracts and (unless `keep_cookies`) cookies for
+/// `hosts`, returning aggregate counts of removed/kept entries (#496).
+pub fn reset_persisted_hosts_opts(
+    hosts: &[String],
+    keep_cookies: bool,
+) -> donsetch_fetch::HostResetCounts {
+    let mut total = donsetch_fetch::HostResetCounts::default();
+    if hosts.is_empty() || crate::config::cfg().state.no_disk_state {
+        return total;
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return total;
+    }
+    let session = donsetch_fetch::Session::at(path);
+    for host in hosts {
+        let c = session.reset_host_opts(host, keep_cookies);
+        total.cookies_removed += c.cookies_removed;
+        total.cookies_kept += c.cookies_kept;
+        total.contracts_removed += c.contracts_removed;
+    }
+    total
+}
+
+/// Clear only mined replay contracts across every persisted host in `v5/state.json`,
+/// keeping every host's cookies intact (#496).
+pub fn reset_all_persisted_contracts() -> donsetch_fetch::HostResetCounts {
+    if crate::config::cfg().state.no_disk_state {
+        return donsetch_fetch::HostResetCounts::default();
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return donsetch_fetch::HostResetCounts::default();
+    }
+    donsetch_fetch::Session::at(path).reset_all_contracts()
+}
+
+/// If `host`'s `www.`/apex sibling holds persisted replay contracts, return
+/// `(sibling_host, count)` so `browser reset <host> --contracts` can point it out.
+pub fn sibling_contract_count(host: &str) -> Option<(String, usize)> {
+    if crate::config::cfg().state.no_disk_state {
+        return None;
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return None;
+    }
+    let sibling = crate::state::GhostState::sibling_host(host);
+    if sibling.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    let count = donsetch_fetch::Session::at(path).contract_count_for_host(&sibling);
+    (count > 0).then_some((sibling, count))
+}
+
+/// Persisted `(cookies, contracts)` counts for `host` in `v5/state.json`.
+pub fn persisted_host_counts(host: &str) -> (usize, usize) {
+    if crate::config::cfg().state.no_disk_state {
+        return (0, 0);
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return (0, 0);
+    }
+    let session = donsetch_fetch::Session::at(path);
+    (
+        session.cookie_count_for_host(host),
+        session.contract_count_for_host(host),
+    )
+}
+
+/// Inventory of `(cookies, contracts)` for every persisted host in `v5/state.json`.
+pub fn persisted_host_inventory() -> std::collections::BTreeMap<String, (usize, usize)> {
+    if crate::config::cfg().state.no_disk_state {
+        return std::collections::BTreeMap::new();
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return std::collections::BTreeMap::new();
+    }
+    donsetch_fetch::Session::at(path).host_inventory()
+}
+
+/// Clear only the HTTP page cache (`<cache>/v5/pages`), keeping learned cookies,
+/// identities, and mined contracts untouched. Returns how many cached files were removed.
+pub fn clear_persisted_page_cache() -> usize {
+    let dir = crate::paths::cache_dir().join("v5").join("pages");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if entry.path().is_file() && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// The blocking session call on a blocking thread, never on a runtime worker,
 /// so peers on the same runtime (in-process servers, the robots gate) keep
 /// being polled while it runs.
@@ -600,21 +901,24 @@ fn hop_guard(
 }
 
 /// A link-initiated navigation's `referer` (Chrome's default
-/// `strict-origin-when-cross-origin`) and its `sec-fetch-site`.
+/// `strict-origin-when-cross-origin`), `sec-fetch-site`, and any explicit
+/// `Accept-Language` override from per-call `lang` or `[persona] locale`.
 fn navigation_headers(referer: Option<&str>, target: &str) -> Vec<(String, String)> {
-    let Some(referer) = referer else {
-        return Vec::new();
-    };
-    vec![
-        (
+    let mut headers = Vec::new();
+    if let Some(referer) = referer {
+        headers.push((
             "referer".into(),
             crate::fetch::client::referer_value(referer, target),
-        ),
-        (
+        ));
+        headers.push((
             "sec-fetch-site".into(),
             crate::fetch::client::fetch_site(referer, target).into(),
-        ),
-    ]
+        ));
+    }
+    if let Some(al) = active_locale().as_deref().and_then(format_accept_language) {
+        headers.push(("accept-language".into(), al));
+    }
+    headers
 }
 
 /// A failure's typed error: the refusal the hop guard recorded, or the class
@@ -645,7 +949,7 @@ fn map_error(raw: String) -> FetchError {
             Some(received) => FetchError::SlowTransfer(received),
             None => FetchError::Timeout,
         },
-        "tls" => FetchError::Tls(detail.to_owned()),
+        "tls" => FetchError::Tls(crate::error::classify_handshake_msg(detail)),
         "connect" => FetchError::Io(std::io::Error::other(detail.to_owned())),
         "proxy" => {
             // A proxy demanding credentials keeps the auth-fail shape the
@@ -811,6 +1115,9 @@ fn verdict_for(
     detected: Verdict,
 ) -> Verdict {
     match (class, detected) {
+        (donsetch_fetch::Class::Empty, _) => Verdict::Empty,
+        (_, Verdict::Empty) => Verdict::Empty,
+        (_, Verdict::ServerError) => Verdict::ServerError,
         (donsetch_fetch::Class::Content, Verdict::Challenge(_) | Verdict::Blocked) => {
             Verdict::ContentOk
         }

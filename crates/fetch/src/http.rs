@@ -205,6 +205,9 @@ pub type HopGuard = Arc<dyn Fn(&str, &str) -> Hop + Send + Sync>;
 pub type RequestStart = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Called with a response's status, URL and headers before reading its body.
 pub type ResponseHead = Arc<dyn Fn(u16, &str, &[(String, String)]) + Send + Sync>;
+/// Called on cross-host redirect hops (`apex -> www`, etc.) to look up the
+/// `Cookie` header scoped strictly to the hop's own URL (RFC 6265 §5.1.3).
+pub type CookieLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The caller's rules for the requests of one fetch.
 #[derive(Clone)]
@@ -217,6 +220,9 @@ pub struct Policy {
     pub request_start: Option<RequestStart>,
     /// Observes status and headers before the body is read or rejected.
     pub response_head: Option<ResponseHead>,
+    /// Optional per-hop cookie lookup for redirect targets on other hosts
+    /// (e.g. `reuters.com -> www.reuters.com` carrying `.reuters.com` cookies).
+    pub hop_cookies: Option<CookieLookup>,
     /// Headers every navigation of this fetch carries over the identity's own
     /// (a link's `referer` and `sec-fetch-site`). Never sent on a subresource.
     pub navigation: Vec<(String, String)>,
@@ -307,6 +313,7 @@ impl Default for Policy {
             hop: None,
             request_start: None,
             response_head: None,
+            hop_cookies: None,
             navigation: Vec::new(),
             request_max: REQUEST_MAX,
             cancel: None,
@@ -571,12 +578,59 @@ fn trust_roots() -> Option<wreq::tls::trust::CertStore> {
                 if base().add_stack_pem_certs(pem).build().is_ok() {
                     builder = builder.add_stack_pem_certs(pem);
                 } else {
-                    eprintln!("[trust] an added CA bundle is not PEM certificates; left out");
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[trust] an added CA bundle is not PEM certificates; left out"
+                    );
                 }
             }
             builder.build().ok().or_else(|| base().build().ok())
         });
     ROOTS.clone()
+}
+
+/// Returns true when headers or magic bytes indicate a binary media payload
+/// (PDF, raster image, archive, audio/video, font, octet-stream) so we skip
+/// allocating a multi-megabyte lossy UTF-8 string copy of the bytes.
+fn is_binary_payload(headers: &[(String, String)], bytes: &[u8]) -> bool {
+    if let Some((_, ct)) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        let media = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if media.starts_with("image/")
+            || media.starts_with("audio/")
+            || media.starts_with("video/")
+            || media.starts_with("font/")
+            || matches!(
+                media.as_str(),
+                "application/pdf"
+                    | "application/octet-stream"
+                    | "application/zip"
+                    | "application/gzip"
+                    | "application/x-gzip"
+                    | "application/wasm"
+            )
+        {
+            // SVG is XML text, not binary.
+            if media != "image/svg+xml" {
+                return true;
+            }
+        }
+    }
+    bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"PK\x03\x04")
 }
 
 /// The proxy schemes the transport dials.
@@ -648,7 +702,12 @@ impl Wire {
     /// `socks5://` URL, credentials in the userinfo), or direct when `None`: the proxy variables of
     /// the environment are not read.
     pub fn via(identity: &Identity, proxy: Option<&str>) -> Result<Self, String> {
-        Self::build(identity, None, proxy, false)
+        Self::build(identity, None, proxy, false, false)
+    }
+
+    /// Like [`Wire::via`], forcing HTTP/1.1 ALPN (no HTTP/2 negotiation).
+    pub fn via_http1(identity: &Identity, proxy: Option<&str>) -> Result<Self, String> {
+        Self::build(identity, None, proxy, false, true)
     }
 
     /// The document client: every resolved address is validated against
@@ -659,7 +718,16 @@ impl Wire {
         guard: &Arc<Guard>,
         proxy: Option<&str>,
     ) -> Result<Self, String> {
-        Self::build(identity, Some(guard), proxy, false)
+        Self::build(identity, Some(guard), proxy, false, false)
+    }
+
+    /// Like [`Wire::resolved`], forcing HTTP/1.1 ALPN (no HTTP/2 negotiation).
+    pub fn resolved_http1(
+        identity: &Identity,
+        guard: &Arc<Guard>,
+        proxy: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::build(identity, Some(guard), proxy, false, true)
     }
 
     /// The same client for a page program's own requests: every redirect hop and
@@ -671,7 +739,7 @@ impl Wire {
         guard: &Arc<Guard>,
         proxy: Option<&str>,
     ) -> Result<Self, String> {
-        Self::build(identity, Some(guard), proxy, true)
+        Self::build(identity, Some(guard), proxy, true, false)
     }
 
     fn build(
@@ -679,6 +747,7 @@ impl Wire {
         guard: Option<&Arc<Guard>>,
         proxy: Option<&str>,
         guard_redirects: bool,
+        http1_only: bool,
     ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -698,8 +767,11 @@ impl Wire {
             // Keep the peer chain on the response: the compromised-CA list is
             // checked after the handshake because wreq exposes no verify hook.
             .tls_info(true)
-            // One identity, one pool: connections are reused inside a process.
-            .pool_max_idle_per_host(4);
+            // One identity, one pool: HTTP/2 multiplexes streams per host, so 2
+            // idle connections per host with a 45s idle timeout keep hot origins
+            // instant while reclaiming idle TLS/socket buffers promptly.
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(45));
         if let Some(roots) = trust_roots() {
             builder = builder.tls_cert_store(roots);
         }
@@ -744,11 +816,22 @@ impl Wire {
             // JA3 is one fixed hash — a stable fingerprint no real Chrome has.
             // Firefox and Safari send a fixed order, so permuting them would be
             // its own lie.
-            if identity.name.starts_with("chrome") {
+            if identity.name.starts_with("chrome") || http1_only {
                 let mut options = builder_options(identity);
-                options.permute_extensions = Some(true);
+                if identity.name.starts_with("chrome") {
+                    options.permute_extensions = Some(true);
+                }
+                if http1_only {
+                    options.alpn_protocols = Some(std::borrow::Cow::Borrowed(&[
+                        wreq::tls::AlpnProtocol::HTTP1,
+                    ]));
+                    options.alps_protocols = None;
+                }
                 builder = builder.tls_options(options);
             }
+        }
+        if http1_only {
+            builder = builder.http1_only();
         }
         let client = builder
             .build()
@@ -756,7 +839,13 @@ impl Wire {
         Ok(Self {
             client,
             runtime: Some(runtime),
-            max_body: guard.map(|guard| guard.limits.response_body_max),
+            // Only the engine's subresource wire enforces the 8 MiB per-op
+            // response cap. A document wire with a DNS resolver guard keeps the
+            // full DOCUMENT_BODY_MAX (64 MiB) so large PDFs/images are not
+            // silently truncated at 8 MiB.
+            max_body: guard_redirects
+                .then(|| guard.map(|guard| guard.limits.response_body_max))
+                .flatten(),
             // Only the engine's client follows redirects inside the client.
             // A document client with a resolver guard still returns each 3xx
             // to the caller's hop loop.
@@ -944,10 +1033,12 @@ impl Wire {
                 hop_cookie_header(call.cookie, &kept, &url)
             } else if same {
                 call.cookie.map(str::to_string)
-            } else if let Some(jar) = here.as_ref().and_then(|k| hop_jars.get(k)) {
-                hop_cookie_header(None, jar, &url)
             } else {
-                None
+                let stored_for_hop = policy.hop_cookies.as_ref().and_then(|lookup| lookup(&url));
+                match here.as_ref().and_then(|k| hop_jars.get(k)) {
+                    Some(jar) => hop_cookie_header(stored_for_hop.as_deref(), jar, &url),
+                    None => stored_for_hop,
+                }
             };
             let mut owned_headers: Vec<(String, String)> = Vec::new();
             let headers: Vec<(&str, &str)> = if hop == 0 {
@@ -998,9 +1089,9 @@ impl Wire {
             )?;
             if same {
                 kept.append(&mut response.cookies);
-            } else if let Some(key) = here {
+            } else if let Some(ref key) = here {
                 hop_jars
-                    .entry(key)
+                    .entry(key.clone())
                     .or_default()
                     .append(&mut response.cookies);
             }
@@ -1020,7 +1111,11 @@ impl Wire {
                 _ => None,
             };
             let Some(next) = next else {
-                response.cookies = kept;
+                response.cookies = if same {
+                    kept
+                } else {
+                    here.and_then(|k| hop_jars.remove(&k)).unwrap_or_default()
+                };
                 response.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 return Ok(response);
             };
@@ -1034,7 +1129,11 @@ impl Wire {
             match verdict {
                 Hop::Follow => {}
                 Hop::Stop => {
-                    response.cookies = kept;
+                    response.cookies = if same {
+                        kept
+                    } else {
+                        here.and_then(|k| hop_jars.remove(&k)).unwrap_or_default()
+                    };
                     response.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     return Ok(response);
                 }
@@ -1334,11 +1433,24 @@ async fn execute_prepared_request(
             collected.extend_from_slice(&chunk);
             progress.store(collected.len(), std::sync::atomic::Ordering::Relaxed);
         }
-        let (body, raw) = match String::from_utf8(collected) {
-            Ok(text) => (text, None),
-            Err(error) => {
-                let bytes = error.into_bytes();
-                (String::from_utf8_lossy(&bytes).into_owned(), Some(bytes))
+        let (body, raw) = if is_binary_payload(&headers, &collected) {
+            // Avoid allocating a 2–3x lossy UTF-8 string for large binary bodies
+            // (PDFs, images, archives). Keep a tiny non-empty prefix so generic
+            // contract checks see the body is present while `raw` holds the
+            // exact payload bytes.
+            let sample = &collected[..collected.len().min(256)];
+            let mut preview = String::from_utf8_lossy(sample).into_owned();
+            if !collected.is_empty() && preview.trim().is_empty() {
+                preview.push_str("binary");
+            }
+            (preview, Some(collected))
+        } else {
+            match String::from_utf8(collected) {
+                Ok(text) => (text, None),
+                Err(error) => {
+                    let bytes = error.into_bytes();
+                    (String::from_utf8_lossy(&bytes).into_owned(), Some(bytes))
+                }
             }
         };
         Ok::<_, String>((status, version, final_url, headers, body, cookies, raw))

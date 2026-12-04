@@ -25,6 +25,33 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Result of an isolated plain-HTTP cookie proof (never mutates shared state).
+#[derive(Clone, Debug)]
+pub struct CookieProof {
+    /// True only when the response was HTTP 2xx AND passed the generic content
+    /// contract as `Class::Content` (rejects walls, challenges, and 200 SPA shells).
+    pub ok: bool,
+    pub status: u16,
+    pub final_url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Result of an isolated plain-HTTP contract proof (never mutates shared state).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ContractProof {
+    pub ok: bool,
+    pub sent_cookie: bool,
+}
+
+/// Host extracted from a final response URL, falling back to the requested host.
+fn response_host(url: &str, fallback: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| fallback.to_ascii_lowercase())
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Keep the response body on the outcome (inspection runs only).
@@ -211,7 +238,7 @@ enum WireGuardKey {
 /// state it learns into. Single-threaded; `donsetch_fetch::Session` pools these.
 pub struct Worker {
     state: State,
-    wires: HashMap<(&'static str, Option<String>, WireGuardKey), Wire>,
+    wires: HashMap<(&'static str, Option<String>, WireGuardKey, bool), Wire>,
     /// The egress of the fetch in progress.
     proxy: Option<String>,
     /// The document guard for this fetch: its resolver pins every name the
@@ -566,32 +593,53 @@ impl Worker {
 
     /// A mined contract's replay: the request the app's own program made when
     /// it assembled this document, as plain HTTP, on the identity and jar that
-    /// mined it, before any JavaScript runs. `None` when there is no contract
-    /// for this URL shape, or it no longer answers; a failed replay is dropped
-    /// and the lane gets its turn, which mines a fresh one.
+    /// mined it, before any JavaScript runs (or before a walled HTML document is
+    /// even requested, when `origin.route == "replay"`). `None` when there is no
+    /// contract for this URL shape, or it no longer answers; a failed replay is
+    /// dropped and the encounter falls through normally.
     #[allow(clippy::too_many_arguments)]
     fn replay_contract(
         &mut self,
         url: &str,
         host: &str,
-        document: &crate::http::Response,
+        doc_url: &str,
         options: &Options,
         started: Instant,
         first_ms: f64,
         attempts: &mut Vec<Attempt>,
         spent_state: bool,
     ) -> Option<Outcome> {
-        let doc_host = url::Url::parse(&document.url)
+        let doc_host = url::Url::parse(doc_url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .unwrap_or_else(|| host.to_string());
         let (contract_host, contract) =
-            if let Some((c, _)) = self.state.contract_any(&doc_host, &document.url) {
+            if let Some((c, _)) = self.state.contract_any(&doc_host, doc_url) {
                 (doc_host, c)
             } else {
-                let (c, _) = self.state.contract_any(host, &document.url)?;
+                let (c, _) = self.state.contract_any(host, doc_url)?;
                 (host.to_string(), c)
             };
+        // Auto-heal stale photo-gallery/ad-strip contracts saved by earlier
+        // versions before sending a network request (#498).
+        if contract.is_media_gallery_contract() {
+            self.state
+                .drop_contract(&contract_host, &contract.identity, &contract.shape);
+            if self.persist {
+                if let Some(origin) = self
+                    .state
+                    .origins
+                    .get_mut(&contract_host)
+                    .map(Arc::make_mut)
+                {
+                    if origin.route.as_deref() == Some("replay") {
+                        origin.route = None;
+                    }
+                }
+                self.save_state();
+            }
+            return None;
+        }
         // The contract is bound to the identity that mined it: the document may
         // have been fetched by another client, but the app's own request is
         // replayed on the wire and jar that witnessed it.
@@ -600,7 +648,7 @@ impl Worker {
         if remaining.as_millis() < 700 {
             return None;
         }
-        let (request_url, headers, body) = contract.materialize(&document.url, &document.url)?;
+        let (request_url, headers, body) = contract.materialize(doc_url, doc_url)?;
         let limits = options.content.clone();
         let guard = crate::envelope::Guard::with_policy(
             limits.clone(),
@@ -681,12 +729,7 @@ impl Worker {
         match response {
             Ok(response) if (200..300).contains(&response.status) => {
                 let body_text = &response.body;
-                match contract.extract_payload(
-                    body_text,
-                    &request_url,
-                    &document.url,
-                    &contract_host,
-                ) {
+                match contract.extract_payload(body_text, &request_url, doc_url, &contract_host) {
                     Some(payload) => {
                         attempts.push(Attempt {
                             identity: identity.name.to_string(),
@@ -725,7 +768,7 @@ impl Worker {
                             host: host.to_string(),
                             // Preserve any redirect the document followed,
                             // while keeping the internal API URL private.
-                            final_url: document.url.clone(),
+                            final_url: doc_url.to_string(),
                             class: Class::Content,
                             identity: Some(identity.name.to_string()),
                             status: response.status,
@@ -791,6 +834,159 @@ impl Worker {
         None
     }
 
+    /// Prove candidate cookies on an isolated worker clone (never mutating shared
+    /// session state). Succeeds only when the live response is HTTP 2xx AND passes
+    /// the generic content contract as `Class::Content` (rejecting walls,
+    /// challenges, and unhydrated HTTP 200 SPA shells).
+    pub fn prove_cookies(
+        &mut self,
+        url: &str,
+        host: &str,
+        identity_name: &str,
+        cookies: &[StoredCookie],
+        allow_private: bool,
+        timeout: Duration,
+    ) -> CookieProof {
+        let empty = CookieProof {
+            ok: false,
+            status: 0,
+            final_url: url.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let Some(identity) = identity::lookup(identity_name) else {
+            return empty;
+        };
+        let host = host.to_ascii_lowercase();
+        if !cookies.is_empty() {
+            self.state
+                .store_cookies(&host, identity.name, cookies.to_vec());
+        }
+        self.proxy = None;
+        self.guard_key = if allow_private {
+            WireGuardKey::PrivateHost(host.clone())
+        } else {
+            WireGuardKey::PublicOnly
+        };
+        self.guard = Some(crate::envelope::Guard::with_policy(
+            crate::envelope::Limits::default(),
+            if allow_private { &host } else { "" },
+            allow_private,
+        ));
+        self.policy = crate::http::Policy {
+            follow: true,
+            request_max: timeout,
+            hop_cookies: self.cookie_lookup(identity.name),
+            ..crate::http::Policy::default()
+        };
+        let cookie = self.state.cookie_header_for(url, identity.name);
+        let result = self.wire(identity).and_then(|wire| {
+            wire.call(
+                identity,
+                crate::http::Call {
+                    method: "GET",
+                    url,
+                    cookie: cookie.as_deref(),
+                    timeout,
+                    extra: &[],
+                    body: None,
+                    cap: Some(4 << 20),
+                    kind: crate::http::Kind::Navigate,
+                },
+            )
+        });
+        self.release();
+        let Ok(response) = result else {
+            return empty;
+        };
+        let contract = Contract::generic();
+        let content = verify_response(
+            response.status,
+            &response.headers,
+            &response.body,
+            &response.url,
+            &contract,
+            true,
+        );
+        let verdict = classify(Evidence {
+            status: response.status,
+            body: &response.body,
+            content_ok: content.passed,
+            headers: &response.headers,
+        });
+        let ok = (200..300).contains(&response.status)
+            && content.passed
+            && verdict.class == Class::Content;
+        CookieProof {
+            ok,
+            status: response.status,
+            final_url: response.url,
+            headers: response.headers,
+            body: response.raw.unwrap_or_else(|| response.body.into_bytes()),
+        }
+    }
+
+    /// Prove a mined request contract with one bounded plain-HTTP call on its
+    /// bound identity and cookie jar (including any candidate `extra_cookies`
+    /// staged on this isolated worker), without mutating shared state.
+    pub fn prove_contract(
+        &mut self,
+        doc_url: &str,
+        contract: &crate::mine::MinedContract,
+        extra_cookies: &[StoredCookie],
+        allow_private: bool,
+        timeout: Duration,
+    ) -> ContractProof {
+        let Some(identity) = identity::lookup(&contract.identity) else {
+            return ContractProof::default();
+        };
+        let Some((request_url, headers, body)) = contract.materialize(doc_url, doc_url) else {
+            return ContractProof::default();
+        };
+        let limits = Options::default().content;
+        let contract_host = contract.host.to_ascii_lowercase();
+        if !extra_cookies.is_empty() {
+            self.state
+                .store_cookies(&contract_host, identity.name, extra_cookies.to_vec());
+        }
+        let guard =
+            crate::envelope::Guard::with_policy(limits.clone(), &contract_host, allow_private);
+        if guard.check_url(&request_url).is_err() {
+            return ContractProof::default();
+        }
+        let Ok(wire) = Wire::guarded(identity, &guard, self.proxy.as_deref()) else {
+            return ContractProof::default();
+        };
+        let cookie = self.state.cookie_header_for(&request_url, identity.name);
+        let sent_cookie = cookie.is_some();
+        let extra: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let Ok(response) = wire.call(
+            identity,
+            crate::http::Call {
+                method: &contract.method,
+                url: &request_url,
+                cookie: cookie.as_deref(),
+                timeout,
+                extra: &extra,
+                body: body.as_deref(),
+                cap: Some(limits.response_body_max),
+                kind: crate::http::Kind::Subresource,
+            },
+        ) else {
+            return ContractProof::default();
+        };
+        if !(200..300).contains(&response.status) {
+            return ContractProof::default();
+        }
+        let ok = contract
+            .extract_payload(&response.body, &request_url, doc_url, &contract_host)
+            .is_some();
+        ContractProof { ok, sent_cookie }
+    }
+
     /// One content-lane run on a shell document: the page's own program, in the
     /// engine, as the identity that received the document and against the state
     /// it owns. A produced document that passes the contract is content, and the
@@ -823,7 +1019,7 @@ impl Worker {
             if let Some(outcome) = self.replay_contract(
                 url,
                 host,
-                response,
+                &response.url,
                 options,
                 started,
                 first_ms,
@@ -913,6 +1109,16 @@ impl Worker {
                 }
             }
         }
+        // A static HTML document with no `<script>` tag cannot hydrate via V8:
+        // skip isolate startup completely.
+        if !response
+            .body
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"<script"))
+        {
+            return None;
+        }
         let lane_started = Instant::now();
         // The lane spends what the encounter has left, never more: an encounter
         // that gives the lane nothing has already ended, and a bench's 3 s
@@ -934,10 +1140,17 @@ impl Worker {
         }
         let mut limits = options.content.clone();
         // The ceiling is not a delay: a lane that finishes quiescent stops at
-        // once, and a lane that needs a moment past the 5 s default (an app's
-        // last data request) is not cut at the boundary. The encounter's own
-        // budget still wins.
-        limits.wall = limits.wall.max(Duration::from_secs(8)).min(remaining);
+        // once. The default 8 s is a *challenge* page's ceiling; a heavy
+        // application (Best Buy's search grid, a commerce SPA) needs longer to
+        // settle, and a caller that allows 20 s for the read has the time. A
+        // short deadline keeps the short ceiling, so a bench's 3 s still ends at
+        // 3 s and the fast path never pays for this.
+        let heavy = if remaining >= Duration::from_secs(13) {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(8)
+        };
+        limits.wall = limits.wall.max(heavy).min(remaining);
         let cookie = self.state.cookie_header_for(&response.url, identity.name);
         let mut lane = match crate::engine::content_within_via_policy(
             &limits,
@@ -1058,7 +1271,7 @@ impl Worker {
                     second_limits.wall = options
                         .deadline
                         .saturating_sub(started.elapsed())
-                        .min(Duration::from_secs(20));
+                        .min(Duration::from_secs(10));
                     if (200..300).contains(&reloaded.status)
                         && second_limits.wall.as_millis() >= 500
                     {
@@ -1103,34 +1316,54 @@ impl Worker {
             }
         }
         let lane_ms = lane.ms.max(lane_started.elapsed().as_secs_f64() * 1000.0);
+        if std::env::var("V5_ENGINE_LOG").is_ok() {
+            for entry in &lane.transcript {
+                eprintln!(
+                    "[engine] transcript {} {} {}B",
+                    entry.status,
+                    entry.url,
+                    entry.body.as_deref().map(str::len).unwrap_or(0)
+                );
+            }
+        }
         // What the program stored is the identity's own state, bound to it.
         self.state
             .store_cookies(host, identity.name, lane.cookies.clone());
-        // Dual-Plane Fusion: when the rendered DOM is graphical/collapsed/partial
-        // (e.g. SVG dependency graphs, collapsed OpenAPI specs, or unmounted
-        // fragments), fuse verified 2xx data responses from the wire transcript.
-        let (produced_document, synth_note) = if !has_custom_predicates {
-            match crate::synthesize::fuse_dom_and_transcript(
-                &lane.document,
-                &response.url,
-                &lane.transcript,
-            ) {
-                Some(fused) => (fused.html, Some(fused.note)),
-                None => (lane.document.clone(), None),
-            }
-        } else {
-            (lane.document.clone(), None)
-        };
-        // The produced document is verified by the same contract a network
-        // document answers, with no header facts to lean on.
-        let content = crate::contract::verify_response(
+        // Verify what the page's own JS rendered first. Only invoke Dual-Plane
+        // Fusion when the rendered DOM itself failed the content contract or is
+        // still thin (< 600 chars, e.g. Canvas/SVG graphs or collapsed OpenAPI);
+        // fusing on an already-passing page injects background widgets/ads (#498).
+        let dom_content = crate::contract::verify_response(
             200,
             &[],
-            &produced_document,
+            &lane.document,
             &response.url,
             contract,
             generic,
         );
+        let (produced_document, synth_note, content) =
+            if !has_custom_predicates && (!dom_content.passed || dom_content.text_chars < 600) {
+                match crate::synthesize::fuse_dom_and_transcript(
+                    &lane.document,
+                    &response.url,
+                    &lane.transcript,
+                ) {
+                    Some(fused) => {
+                        let fused_content = crate::contract::verify_response(
+                            200,
+                            &[],
+                            &fused.html,
+                            &response.url,
+                            contract,
+                            generic,
+                        );
+                        (fused.html, Some(fused.note), fused_content)
+                    }
+                    None => (lane.document.clone(), None, dom_content),
+                }
+            } else {
+                (lane.document.clone(), None, dom_content)
+            };
         attempts.push(Attempt {
             identity: identity.name.to_string(),
             transport: "program".to_string(),
@@ -1178,14 +1411,16 @@ impl Worker {
                 .record(host, identity.name, "content", true, lane_ms);
         }
         // The first run that produces content is the witness; mine the request
-        // that assembled it so every later encounter answers without JS. The
-        // request URL is not printed: it may carry the app's own key.
-        let mined = crate::mine::mine(
-            &produced_document,
-            &response.url,
-            identity.name,
-            &lane.transcript,
-        );
+        // that assembled it so every later encounter answers without JS. Mine
+        // against the real rendered DOM (`lane.document`) whenever the DOM had
+        // its own substance (>= 400 chars) so transcript fusion cannot
+        // circularly self-confirm an unrendered background widget (#498).
+        let mine_target = if synth_note.is_some() && lane.text_chars < 400 {
+            &produced_document
+        } else {
+            &lane.document
+        };
+        let mined = crate::mine::mine(mine_target, &response.url, identity.name, &lane.transcript);
         let mined_note = mined.as_ref().map(|contract| {
             format!(
                 "mined replay contract ({:?}): {} ({} response, shape {}), at least {} items",
@@ -1365,17 +1600,38 @@ impl Worker {
         }
     }
 
+    /// Build a cheap `Arc`-snapshotted redirect-hop cookie lookup for `identity`.
+    fn cookie_lookup(&self, identity: &'static str) -> Option<crate::http::CookieLookup> {
+        if self.state.cookies.is_empty() {
+            return None;
+        }
+        let jar = self.state.cookies.clone();
+        Some(Arc::new(move |url: &str| {
+            crate::state::cookie_header_for_jar(&jar, url, identity)
+        }))
+    }
+
     fn wire(&mut self, identity: &'static Identity) -> Result<&Wire, String> {
+        self.wire_with_http1(identity, false)
+    }
+
+    fn wire_with_http1(
+        &mut self,
+        identity: &'static Identity,
+        http1_only: bool,
+    ) -> Result<&Wire, String> {
         let guard_key = if self.guard.is_some() && self.proxy.is_none() {
             self.guard_key.clone()
         } else {
             WireGuardKey::None
         };
-        let key = (identity.name, self.proxy.clone(), guard_key);
+        let key = (identity.name, self.proxy.clone(), guard_key, http1_only);
         if !self.wires.contains_key(&key) {
-            let wire = match (&self.guard, self.proxy.as_deref()) {
-                (Some(guard), None) => Wire::resolved(identity, guard, None)?,
-                _ => Wire::via(identity, self.proxy.as_deref())?,
+            let wire = match (&self.guard, self.proxy.as_deref(), http1_only) {
+                (Some(guard), None, true) => Wire::resolved_http1(identity, guard, None)?,
+                (Some(guard), None, false) => Wire::resolved(identity, guard, None)?,
+                (_, _, true) => Wire::via_http1(identity, self.proxy.as_deref())?,
+                (_, _, false) => Wire::via(identity, self.proxy.as_deref())?,
             };
             self.wires.insert(key.clone(), wire);
         }
@@ -1418,11 +1674,24 @@ impl Worker {
         {
             self.wires.clear();
         } else {
-            // Do not accumulate unbounded per-host private-allowed wires across
-            // distinct test/local hosts; shared public-only wires stay pooled.
+            // Do not accumulate unbounded per-host private-allowed wires or
+            // excess proxy/identity wires across long-lived MCP sessions;
+            // keep direct public-only wires warm up to a bounded cap.
             if matches!(prev_guard, WireGuardKey::PrivateHost(_)) {
                 self.wires
-                    .retain(|(_, _, k), _| !matches!(k, WireGuardKey::PrivateHost(_)));
+                    .retain(|(_, _, k, _), _| !matches!(k, WireGuardKey::PrivateHost(_)));
+            }
+            const MAX_WORKER_WIRES: usize = 8;
+            if self.wires.len() > MAX_WORKER_WIRES {
+                // Drop proxied wires first, then trim remaining entries to cap.
+                self.wires.retain(|(_, proxy, _, _), _| proxy.is_none());
+                while self.wires.len() > MAX_WORKER_WIRES {
+                    if let Some(first_key) = self.wires.keys().next().cloned() {
+                        self.wires.remove(&first_key);
+                    } else {
+                        break;
+                    }
+                }
             }
             // `wire` sets the policy of the request that uses a wire before
             // every use, so the default left here is never applied.
@@ -1443,12 +1712,27 @@ impl Worker {
             .ok_or_else(|| format!("request: not a URL: {}", once.url))?;
         self.proxy = once.proxy.clone();
         self.policy = once.policy.clone();
-        self.guard = None;
-        self.guard_key = WireGuardKey::None;
+        if self.proxy.is_none() {
+            self.guard_key = if once.allow_private {
+                WireGuardKey::PrivateHost(host.clone())
+            } else {
+                WireGuardKey::PublicOnly
+            };
+            self.guard = Some(crate::envelope::Guard::with_policy(
+                crate::envelope::Limits::default(),
+                if once.allow_private { &host } else { "" },
+                once.allow_private,
+            ));
+        } else {
+            self.guard = None;
+            self.guard_key = WireGuardKey::None;
+        }
         let stateless_redirect = is_stateless_redirect_url(&once.url);
         let cookie = if once.cookies && !stateless_redirect {
+            self.policy.hop_cookies = self.cookie_lookup(identity.name);
             self.state.cookie_header_for(&once.url, identity.name)
         } else {
+            self.policy.hop_cookies = None;
             None
         };
         let headers: Vec<(&str, &str)> = once
@@ -1456,31 +1740,44 @@ impl Worker {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
-        let result = self.wire(identity).and_then(|wire| {
-            wire.call(
-                identity,
-                crate::http::Call {
-                    method: "GET",
-                    url: &once.url,
-                    cookie: cookie.as_deref(),
-                    timeout: once.timeout,
-                    extra: &headers,
-                    body: None,
-                    cap: once.cap,
-                    kind: once.kind,
-                },
-            )
-        });
+        let result = self
+            .wire_with_http1(identity, once.http1_only)
+            .and_then(|wire| {
+                wire.call(
+                    identity,
+                    crate::http::Call {
+                        method: once.method.as_deref().unwrap_or("GET"),
+                        url: &once.url,
+                        cookie: cookie.as_deref(),
+                        timeout: once.timeout,
+                        extra: &headers,
+                        body: once.body.as_deref(),
+                        cap: once.cap,
+                        kind: once.kind,
+                    },
+                )
+            });
         self.release();
         let response = result?;
+        let now = crate::state::now_unix();
+        let mut reply_cookies: Vec<(String, String)> = Vec::new();
+        for cookie in &response.cookies {
+            reply_cookies.retain(|(name, _)| name != &cookie.name);
+            if cookie.expires_unix.is_none_or(|exp| exp > now) {
+                reply_cookies.push((cookie.name.clone(), cookie.value.clone()));
+            }
+        }
         if once.cookies && !stateless_redirect {
             let cookies = response.cookies.iter().map(stored).collect();
-            self.state.store_cookies(&host, identity.name, cookies);
+            let final_host = response_host(&response.url, &host);
+            self.state
+                .store_cookies(&final_host, identity.name, cookies);
         }
         Ok(crate::Reply {
             status: response.status,
             url: response.url,
             headers: response.headers,
+            cookies: reply_cookies,
             bytes: response.raw.unwrap_or_else(|| response.body.into_bytes()),
             identity: identity.name,
             version: response.version,
@@ -1512,6 +1809,37 @@ impl Worker {
             self.guard_key = WireGuardKey::None;
         }
         let outcome = self.through_cache(url, options);
+        // A stale search URL: the site moved its search page and answers the old
+        // one with a 404 (Sephora's `/shop?keyword=…` → `/error/404`). Every
+        // searchable site names its search route the same way, and the query the
+        // caller asked for goes with it; one request to that route is the
+        // caller's question, asked the way the site now spells it. The first
+        // answer stands unless the second is content.
+        let mut outcome = outcome;
+        if let Some(next) = search_route(url, &outcome) {
+            let spent = std::time::Duration::from_secs_f64(outcome.ms_total.max(0.0) / 1000.0);
+            let mut second_options = options.clone();
+            second_options.deadline = options.deadline.saturating_sub(spent);
+            if second_options.deadline.as_millis() >= 800 {
+                let mut second = self.through_cache(&next, &second_options);
+                second.ms_total += outcome.ms_total;
+                second.evidence.insert(
+                    0,
+                    format!(
+                        "search route: the named URL answers {}; the origin's own search route was asked",
+                        outcome.status
+                    ),
+                );
+                if second.class == Class::Content {
+                    outcome = second;
+                } else {
+                    outcome.evidence.insert(
+                        0,
+                        format!("search route: {next} answered {}", second.status),
+                    );
+                }
+            }
+        }
         self.release();
         self.pending = None;
         self.captured = None;
@@ -1540,7 +1868,7 @@ impl Worker {
             Some(forced) => forced.clone(),
             None => self
                 .state
-                .order(&host, &identity::names())
+                .order(&host, &identity::first_contact())
                 .into_iter()
                 .next()
                 .unwrap_or_default(),
@@ -2074,7 +2402,13 @@ impl Worker {
             }
         };
         let host = parsed.host_str().unwrap_or_default().to_string();
-        let prior = identity::names();
+        // A store that answers with a market chooser instead of the page is
+        // asked the way its own splash page says to stay, from the first
+        // request: the pair costs no hop, and the page it unlocks is the one
+        // the caller asked for.
+        let market = crate::splash::apply(&host, url);
+        let url = market.as_deref().unwrap_or(url);
+        let prior = identity::first_contact();
         let order = match &options.identity {
             Some(forced) => vec![forced.clone()],
             None => self.state.order(&host, &prior),
@@ -2098,13 +2432,19 @@ impl Worker {
             .get(&host)
             .and_then(|state| state.wall_vendor.clone());
         let vendor_passable = remembered_vendor
-            .map(|vendor| !self.state.vendor_order(&vendor).is_empty())
+            .as_ref()
+            .map(|vendor| !self.state.vendor_order(vendor).is_empty())
             .unwrap_or(false);
         // An HTTP error is about the URL that drew it (an agent's guessed path
         // that 404s), not the client: it does not shrink what the next URL on
         // this origin may try. An error answer still ends its own encounter.
         let budget = match remembered.as_deref() {
             Some("wall_interaction") if !vendor_passable => 1,
+            // A Cloudflare program wall is answered by an identity *or* by the
+            // engine's mint, and the mint needs a turn after the classes that
+            // carry its payload were challenged: measured, Crunchbase passes as
+            // firefox and as okhttp while every Chrome class is challenged.
+            Some("wall_program") if remembered_vendor.as_deref() == Some("cloudflare") => 3,
             Some(_) => 2,
             None => options.max_tries,
         };
@@ -2142,6 +2482,31 @@ impl Worker {
             .origins
             .get(&host)
             .and_then(|origin| origin.route.clone());
+        // A mined request contract (from V8 or a tier-2 browser harvest) can
+        // answer directly over plain HTTP before touching a walled HTML shell.
+        // If it breaks, it is dropped immediately and the encounter proceeds.
+        let has_custom_predicates = contract.title_contains.is_some()
+            || contract.text_contains.is_some()
+            || contract.selectors.is_some()
+            || contract.allowed_origins.is_some();
+        if !has_custom_predicates
+            && routed.as_deref() == Some("replay")
+            && self.state.contract_any(&host, url).is_some()
+        {
+            if let Some(outcome) =
+                self.replay_contract(url, &host, url, options, started, 0.0, &mut attempts, false)
+            {
+                return outcome;
+            }
+            if self.persist {
+                if let Some(origin) = self.state.origins.get_mut(&host).map(Arc::make_mut) {
+                    if origin.route.as_deref() == Some("replay") {
+                        origin.route = None;
+                    }
+                }
+                self.save_state();
+            }
+        }
         if planned.is_some() && (routed.as_deref() == Some("data") || preferred) {
             if let Some(identity) = order.first().and_then(|name| identity::lookup(name)) {
                 data_tried = true;
@@ -2174,6 +2539,15 @@ impl Worker {
         let mut tries = 0usize;
         // One interaction wall is spent before the encounter stops on it.
         let mut interaction_asked = false;
+        // A shell has been retried once as another client class.
+        let mut shell_extra = false;
+        // An identity that answered a challenge with the cookie it was handed
+        // has spent its one cookie retry.
+        let mut cookie_retried: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        // Identities that have answered once. A reorder for another client class
+        // must not hand the same one a second look.
+        let mut tried: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut last_wall: Option<crate::classify::Wall> = None;
         // The previous attempt's answer: class, status and body hash.
         let mut last_answer: Option<(Class, u16, u64)> = None;
@@ -2188,6 +2562,7 @@ impl Worker {
             let index = tries;
             tries += 1;
             let name = &name;
+            tried.insert(name.to_string());
             let Some(identity) = identity::lookup(name) else {
                 continue;
             };
@@ -2275,6 +2650,11 @@ impl Worker {
             };
             let pending_entry = self.pending.as_ref().map(|pending| pending.entry.clone());
             let mut validators_sent = !conditional.is_empty();
+            self.policy.hop_cookies = if stateless_redirect {
+                None
+            } else {
+                self.cookie_lookup(identity.name)
+            };
             let mut response = {
                 let wire = match self.wire(identity) {
                     Ok(wire) => wire,
@@ -2348,10 +2728,26 @@ impl Worker {
                             // handshake (badssl.com: 0.3 s RTT, 1.1 s TLS), not a
                             // server that heard the request and went silent.
                             stalled |= error.starts_with("timeout:") && !connect_phase(&error);
-                            let fresh = queue.iter().position(|name| {
-                                identity::lookup(name)
-                                    .is_some_and(|next| !failed_wires.contains(&next.wire_class()))
-                            });
+                            // The next identifier is asked on another wire class.
+                            // Among the classes still left, the reference browser
+                            // goes first: an edge that resets a stream for a plain
+                            // or OkHttp client (Best Buy's Akamai) serves the
+                            // browser class the page it was asked for.
+                            let fresh = queue
+                                .iter()
+                                .position(|name| {
+                                    identity::lookup(name).is_some_and(|next| {
+                                        !failed_wires.contains(&next.wire_class())
+                                            && next.wire_class() == "chrome"
+                                    })
+                                })
+                                .or_else(|| {
+                                    queue.iter().position(|name| {
+                                        identity::lookup(name).is_some_and(|next| {
+                                            !failed_wires.contains(&next.wire_class())
+                                        })
+                                    })
+                                });
                             match fresh {
                                 Some(at) => {
                                     if let Some(moved) = queue.remove(at) {
@@ -2504,6 +2900,26 @@ impl Worker {
                 && !content_tried
                 && (200..300).contains(&response.status)
             {
+                // The lane runs the document's own program as the client it was
+                // served to, and a shell served to a plain client is often a
+                // different shell: Instagram hands a plain client an empty frame
+                // and the browser class the profile with its posts inline. A
+                // browser class still in the queue is asked first, and the lane
+                // then runs on that document, as that identity.
+                if identity.family == identity::Family::Plain
+                    && !shell_extra
+                    && tries < budget.max(1)
+                {
+                    if let Some(at) = queue.iter().position(|name| {
+                        identity::lookup(name).is_some_and(|next| next.wire_class() == "chrome")
+                    }) {
+                        shell_extra = true;
+                        if let Some(moved) = queue.remove(at) {
+                            queue.push_front(moved);
+                        }
+                        continue;
+                    }
+                }
                 content_tried = true;
                 if let Some(outcome) = self.content_lane(
                     url,
@@ -2518,6 +2934,33 @@ impl Worker {
                     spent_state,
                 ) {
                     return outcome;
+                }
+                // The lane's own document was refused because the site says it
+                // has nothing (Target answers its search with "this page is
+                // currently unavailable") or because what it serves is a locale
+                // gate. Every further client is shown the same notice, so the
+                // encounter ends here: four identities and eleven seconds for one
+                // notice is the slowest way to say the site has nothing.
+                let nothing_to_give = attempts.last().is_some_and(|attempt| {
+                    attempt.note.as_deref().is_some_and(|note| {
+                        note.contains("outage notice") || note.contains("gate page")
+                    })
+                });
+                if nothing_to_give {
+                    return answer(
+                        url,
+                        host.clone(),
+                        &response,
+                        Class::Incomplete,
+                        identity.name,
+                        Ended {
+                            started,
+                            first_ms,
+                            attempts,
+                            spent_state,
+                            capture: options.capture_body,
+                        },
+                    );
                 }
             }
 
@@ -2539,12 +2982,55 @@ impl Worker {
                 }
             }
             let cookies: Vec<StoredCookie> = response.cookies.iter().map(stored).collect();
-            if self.persist && !stateless_redirect {
+            // The answer's own cookies are state, whether or not this session
+            // writes state to disk: a challenge hands its cookie to the refusal
+            // (DataDome's `datadome` rides the 403, Cloudflare's `__cf_bm` rides
+            // the challenge) and a first visit's session cookie is what the next
+            // request would carry in a browser. A jar that forgets them makes
+            // every request look like a browser that has never been here, and
+            // loses the one thing the origin just offered.
+            if !stateless_redirect {
+                let cookie_host = response_host(&response.url, &host);
                 self.state
-                    .store_cookies(&host, identity.name, cookies.clone());
+                    .store_cookies(&cookie_host, identity.name, cookies.clone());
             }
+            // A browser answers a challenge that handed it a cookie with that
+            // cookie. The same client asks once more, before any other identity
+            // and before any program runs: DataDome's refusal sets `datadome`
+            // and the page follows it, Cloudflare's challenge sets `__cf_bm`.
+            // Only classes a cookie can clear qualify (never 404/5xx, 429,
+            // login, or paywall), only a cookie that actually changes the
+            // request counts, and only once per identity (max 2 per encounter)
+            // without burning an identity-diversity turn.
+            let cookie_retryable = matches!(
+                verdict.class,
+                Class::WallIdentity
+                    | Class::WallContract
+                    | Class::WallProgram
+                    | Class::WallInteraction
+            );
+            // Active Cloudflare managed challenges (`cf-mitigated: challenge`)
+            // hand back `__cf_bm` / `_cfuvid` telemetry cookies that never clear
+            // the challenge by themselves (only `cf_clearance` does); retrying
+            // the same identity without `cf_clearance` burns a full RTT per class.
+            let is_cf_mitigated = response.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("cf-mitigated")
+                    && v.to_ascii_lowercase().contains("challenge")
+            });
+            let set_cf_clearance = cookies
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("cf_clearance") && !c.value.is_empty());
+            let will_cookie_retry = cookie_retryable
+                && !(is_cf_mitigated && !set_cf_clearance)
+                && !stateless_redirect
+                && cookie_retried.len() < 2
+                && !cookie_retried.contains(identity.name)
+                && {
+                    let handed = self.state.cookie_header_for(url, identity.name);
+                    handed.is_some() && handed != cookie_header
+                };
             let class_name = class_name(verdict.class);
-            if self.persist && !stateless_redirect {
+            if self.persist && !stateless_redirect && !will_cookie_retry {
                 self.state.record(
                     &host,
                     identity.name,
@@ -2584,6 +3070,15 @@ impl Worker {
 
             last_wall = verdict.wall.clone();
             last_evidence = verdict.evidence.clone();
+            if will_cookie_retry {
+                cookie_retried.insert(identity.name.to_string());
+                spent_state = true;
+                // Refund the diversity turn so a cookie handshake never starves
+                // a fallback identity on remembered hosts with budget = 2.
+                tries = tries.saturating_sub(1);
+                queue.push_front(identity.name.to_string());
+                continue;
+            }
             // A named vendor reorders what is left: the identities it has let
             // through come next. A forced identity has nothing to reorder.
             let mut escalation: Vec<String> = Vec::new();
@@ -2605,7 +3100,9 @@ impl Worker {
             if verdict.class == Class::Content {
                 if self.persist {
                     if let Some(origin) = self.state.origins.get_mut(&host).map(Arc::make_mut) {
-                        origin.route = None;
+                        if origin.route.as_deref() != Some("replay") {
+                            origin.route = None;
+                        }
                     }
                     self.save_state();
                 }
@@ -2821,12 +3318,27 @@ impl Worker {
                 }
             }
 
-            // AWS WAF decides on the client class: a plain client is served a
-            // different page than a browser. Ask as the Chrome class first, then
-            // run the site's own program in our process. One mint per encounter;
-            // the credential is bound to the identity that minted it, and only
-            // what the server accepts counts.
-            if (verdict.class == Class::WallProgram || credential_refused) && !engine_tried {
+            // The site's own program, when the wall is one: AWS WAF decides on
+            // the client class (ask as Chrome, then mint), Cloudflare serves its
+            // managed challenge as a page of its own, Reddit ships a token form,
+            // and a DataDome interstitial is a small page whose whole content is
+            // the script that mints its cookie. One mint per encounter; the
+            // credential binds to the identity that minted it, and only what the
+            // server accepts counts.
+            let program_page = verdict.class == Class::WallProgram
+                || credential_refused
+                || (verdict.class == Class::WallInteraction
+                    && crate::engine::is_datadome_page(&response.body))
+                // An Akamai behavioral challenge is served as a *contract* page
+                // (`x-amzn`-less, `sec-if-cpt`): the sensor program is the page's
+                // whole content, and running it mints `_abck`.
+                || (verdict.class == Class::WallContract
+                    && verdict
+                        .wall
+                        .as_ref()
+                        .is_some_and(|wall| wall.vendor == "akamai")
+                    && crate::engine::is_akamai_page(&response.body));
+            if program_page && !engine_tried {
                 engine_tried = true;
                 // Which vendor's program is this? AWS WAF decides by client class;
                 // Cloudflare serves its managed challenge as a page of its own.
@@ -2853,7 +3365,11 @@ impl Worker {
                     // on an empty 403) names the wall but carries no program, and
                     // identity selection is what answers that. The engine runs
                     // only on a page that holds the program, and only on the last
-                    // attempt the encounter allows — identity first, always.
+                    // attempt the encounter allows — identity first, always:
+                    // Cloudflare lets a plain or app client through where it
+                    // challenges a browser, so the cheap classes answer before a
+                    // 10 s mint is spent (measured: Glassdoor 1.2 s as plain,
+                    // 9.1 s when the mint fired on attempt two).
                     Some("cloudflare")
                 } else if crate::engine::is_reddit_page(&response.body) && response.status != 429 {
                     // Reddit's gate is served to every class that is not a
@@ -2865,6 +3381,20 @@ impl Worker {
                     // A 429 is the origin asking for time, not a program: it is
                     // paced, never minted on.
                     Some("reddit")
+                } else if crate::engine::is_datadome_page(&response.body) && response.status != 429
+                {
+                    // DataDome's interstitial is `var dd = {…}` plus the script
+                    // that spends it: the page's whole content is the program
+                    // that mints the `datadome` cookie. The first wall is the
+                    // right time -- the answer is the client's own fingerprint,
+                    // which the identity that received it already carries.
+                    Some("datadome")
+                } else if crate::engine::is_akamai_page(&response.body) && response.status != 429 {
+                    // Akamai's behavioral challenge: the page is the sensor
+                    // program, and running it is what mints `_abck`. It is run as
+                    // the class that was challenged -- the sensor's verdict is
+                    // about that class's own surfaces.
+                    Some("akamai")
                 } else {
                     None
                 };
@@ -3302,10 +3832,14 @@ impl Worker {
                     }
                 }
             }
-            // A rate limit that names when to come back is about this address,
-            // not this client: asking again now as someone else is the burst
-            // that escalates a site. The wait is the answer.
-            let told_to_wait = response.status == 429 && retry_hint(&response.headers).is_some();
+            // A rate limit (429) that names Retry-After, returns an empty body
+            // (e.g. Kasada 0-byte 429), or repeats across two client classes is
+            // about this IP, not the fingerprint: hammering 3-4 identities wastes
+            // seconds and worsens IP reputation.
+            let told_to_wait = response.status == 429
+                && (retry_hint(&response.headers).is_some()
+                    || response.body.trim().is_empty()
+                    || last_answer.is_some_and(|(_, st, _)| st == 429));
             // Two identities in a row were shown the same text and no wall named
             // itself: the client is not what the site is reacting to, and the
             // next will be shown it too. Text, not bytes: a per-request nonce in
@@ -3317,12 +3851,33 @@ impl Worker {
             );
             let identity_blind = verdict.wall.is_none() && last_answer == Some(shown);
             last_answer = Some(shown);
+            // A client-rendered shell is not the same shell to every client:
+            // Instagram serves a plain client an empty frame and the browser
+            // class the profile with its posts inline. Before the shell is final,
+            // one more identity — the browser class first — is asked, unless we
+            // already asked as Chrome.
+            if verdict.class == Class::Shell
+                && !shell_extra
+                && content_tried
+                && identity.wire_class() != "chrome"
+            {
+                if let Some(at) = queue.iter().position(|name| {
+                    !tried.contains(name)
+                        && identity::lookup(name).is_some_and(|next| next.wire_class() == "chrome")
+                }) {
+                    shell_extra = true;
+                    if let Some(moved) = queue.remove(at) {
+                        queue.push_front(moved);
+                    }
+                    continue;
+                }
+            }
             if interaction_final
                 || told_to_wait
                 || identity_blind
                 || matches!(
                     verdict.class,
-                    Class::Shell | Class::HttpError | Class::Network
+                    Class::Shell | Class::Empty | Class::HttpError | Class::Network
                 )
             {
                 // An incomplete 2xx that is about to end the encounter still
@@ -3559,8 +4114,60 @@ fn is_program_page(vendor: &str, body: &str) -> bool {
     match vendor {
         "cloudflare" => crate::engine::is_cloudflare_page(body),
         "reddit" => crate::engine::is_reddit_page(body),
+        "datadome" => crate::engine::is_datadome_page(body),
+        "akamai" => crate::engine::is_akamai_page(body),
         _ => crate::engine::is_aws_waf_page(body),
     }
+}
+
+/// The origin's own search route for a URL that answers 404 while carrying a
+/// search query: `/search`, with the caller's query kept. Every searchable site
+/// spells its search page that way; an origin that does not answer there is
+/// asked nothing more, and the caller keeps the honest 404.
+fn search_route(url: &str, outcome: &Outcome) -> Option<String> {
+    if outcome.status != 404 {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.path().eq_ignore_ascii_case("/search") {
+        return None;
+    }
+    const EXPLICIT_SEARCH_KEYS: &[&str] = &[
+        "q",
+        "query",
+        "keyword",
+        "keywords",
+        "search",
+        "searchterm",
+        "search_query",
+        "term",
+        "terms",
+        "st",
+    ];
+    const SHORT_SEARCH_KEYS: &[&str] = &["k", "s", "text"];
+    let path_lower = parsed.path().to_ascii_lowercase();
+    let search_like_path = path_lower.split('/').any(|seg| {
+        matches!(
+            seg,
+            "shop" | "search" | "browse" | "find" | "catalog" | "products" | "store" | "s"
+        )
+    });
+    let asked = parsed.query_pairs().any(|(name, value)| {
+        !value.trim().is_empty()
+            && (EXPLICIT_SEARCH_KEYS
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key))
+                || (search_like_path
+                    && SHORT_SEARCH_KEYS
+                        .iter()
+                        .any(|key| name.eq_ignore_ascii_case(key))))
+    });
+    if !asked {
+        return None;
+    }
+    let mut target = parsed;
+    target.set_path("/search");
+    Some(target.to_string())
 }
 
 /// Two spellings of one URL (the wire may normalise what it was given).
@@ -3703,6 +4310,7 @@ pub fn class_name(class: Class) -> &'static str {
         Class::WallProgram => "wall_program",
         Class::Shell => "shell",
         Class::Incomplete => "incomplete",
+        Class::Empty => "empty",
         Class::Network => "network",
         Class::HttpError => "http_error",
     }

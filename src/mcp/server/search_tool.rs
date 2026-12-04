@@ -35,11 +35,26 @@ pub(super) async fn search_tool(
         Some("paper") => Some(Intent::Paper),
         Some("news") => Some(Intent::News),
         Some("entity") => Some(Intent::Entity),
+        Some("image") => Some(Intent::Image),
         _ => None,
     };
+    let contact_sheet = args
+        .get("contact_sheet")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     search::SEARCH_DEADLINE
         .scope(deadline.map(|d| tokio::time::Instant::now() + d), async {
+            if intent == Some(Intent::Image) {
+                let query = &queries[0];
+                return run_with_budget(
+                    search_images_inner(daemon, &queries, max, lang.as_ref(), contact_sheet),
+                    deadline,
+                    ctx.as_mut(),
+                    || search_deadline_error(query),
+                )
+                .await;
+            }
             if queries.len() == 1 {
                 let query = &queries[0];
                 run_with_budget(
@@ -61,6 +76,127 @@ pub(super) async fn search_tool(
             }
         })
         .await
+}
+
+async fn search_images_inner(
+    daemon: &Arc<Daemon>,
+    queries: &[String],
+    max: usize,
+    lang: Option<&crate::search::Lang>,
+    contact_sheet: bool,
+) -> Value {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+    for q in queries {
+        if let Some(problem) = search::validate_query(q) {
+            return tool_error_structured(
+                format!("search: {problem}"),
+                "permanent",
+                Some(json!({
+                    "query": q,
+                    "next_action": "fix the query and search again",
+                })),
+            );
+        }
+    }
+
+    let requested = max.clamp(1, 12);
+    daemon.byok.reload();
+    let prefer_searxng = daemon.byok.has_searxng() && !daemon.byok.is_local_default();
+    let out = crate::search::images::search_images_multi_with_searxng(
+        queries,
+        requested,
+        lang,
+        contact_sheet,
+        prefer_searxng,
+    )
+    .await;
+    let urls: Vec<String> = out.results.iter().map(|h| h.image_url.clone()).collect();
+    let handles = bind_search_urls(daemon, &urls).await;
+    let handles_opt = (!handles.is_empty()).then_some(handles.as_slice());
+    let md = crate::search::images::render_image_markdown_with_handles(&out, handles_opt);
+
+    let mut content = Vec::new();
+    if let Some(png) = &out.sheet_png {
+        content.push(json!({
+            "type": "image",
+            "data": BASE64_STANDARD.encode(png),
+            "mimeType": "image/png"
+        }));
+    }
+    content.push(json!({ "type": "text", "text": md }));
+
+    let results = out
+        .results
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let mut item = json!({
+                "rank": i + 1,
+                "title": h.title,
+                "image_url": h.image_url,
+                "source": h.source,
+            });
+            if let Some(handle) = handles.get(i) {
+                item["handle"] = json!(handle);
+            }
+            if let Some(t) = &h.thumb_url {
+                item["thumb_url"] = json!(t);
+            }
+            if let Some(p) = &h.page_url {
+                item["page_url"] = json!(p);
+            }
+            if let Some(w) = h.width {
+                item["width"] = json!(w);
+            }
+            if let Some(ht) = h.height {
+                item["height"] = json!(ht);
+            }
+            item
+        })
+        .collect::<Vec<_>>();
+
+    let answered_sources = out.sources.iter().filter(|s| s.state == "answered").count();
+    let degraded = answered_sources == 0 || out.results.is_empty();
+    let elapsed_ms = out.elapsed.as_millis() as u64;
+
+    let mut structured = json!({
+        "ok": true,
+        "intent": "image",
+        "query": out.query,
+        "provider": "keyless-images",
+        "elapsed_ms": elapsed_ms,
+        "filled": !out.results.is_empty(),
+        "requested_results": requested,
+        "returned_results": out.results.len(),
+        "underfilled": out.results.len() < requested,
+        "answered_sources": answered_sources,
+        "degraded": degraded,
+        "contact_sheet": out.sheet_png.is_some(),
+        "results": results,
+        "sources": out.sources,
+    });
+    if contact_sheet {
+        structured["sheet_tiles"] = json!(out.sheet_tiles);
+        structured["sheet_attempted"] = json!(out.sheet_attempted);
+    }
+    if let Some(note) = &out.sheet_note {
+        structured["sheet_note"] = json!(note);
+    }
+    if out.results.is_empty() {
+        structured["next_action"] =
+            json!("no image source returned matching items; rephrase with visual nouns or retry");
+    } else if out.results.len() < requested.min(3) {
+        structured["next_action"] =
+            json!("thin image answer; broaden terms or add a query_variant");
+    }
+
+    json!({
+        "content": content,
+        "structuredContent": structured,
+        "isError": false,
+    })
 }
 
 /// Parse the required base query and at most two explicit alternate
@@ -103,10 +239,25 @@ pub(super) fn parse_search_queries(args: &Value) -> Result<Vec<String>, String> 
     Ok(queries)
 }
 
+/// What happened to a configured BYOK provider during a failed search (#477).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ByokFailureState {
+    /// No BYOK search provider is configured.
+    Unconfigured,
+    /// A BYOK search provider is configured, was bypassed because an explicit
+    /// `lang` was requested and no language-aware provider (such as SearXNG)
+    /// is configured (#472, #477).
+    SkippedExplicitLang,
+    /// A BYOK search provider was attempted and failed (`tried_first` records
+    /// whether BYOK ran before local in BYOK-first mode or after local in
+    /// local-first fallback mode).
+    Failed { detail: String, tried_first: bool },
+}
+
 #[derive(Debug)]
 pub(super) struct SearchFailure {
     pub(super) cause: String,
-    pub(super) byok_tried: bool,
+    pub(super) byok: ByokFailureState,
     /// "permanent" for bad input that no retry or fallback fixes
     /// (validate_query rejected it before any engine was contacted);
     /// "transient" for exhausted engines/providers.
@@ -126,7 +277,7 @@ pub(super) async fn search_inner(
 ) -> Value {
     match search_read(daemon, query, max, intent, read, lang).await {
         Ok(out) => render_search_outcome(daemon, &out, max).await,
-        Err(failure) => search_error(query, &failure.cause, failure.byok_tried, failure.kind),
+        Err(failure) => search_error(query, &failure.cause, &failure.byok, failure.kind),
     }
 }
 
@@ -212,7 +363,7 @@ pub(super) fn search_model_meta(
     let answered = out
         .report
         .iter()
-        .filter(|r| matches!(r.status.as_str(), "ok" | "cached" | "thin"))
+        .filter(|r| matches!(r.status.as_str(), "ok" | "cached" | "thin" | "degraded"))
         .count();
     item["filled"] = json!(!out.results.is_empty());
     item["requested_results"] = json!(requested);
@@ -272,10 +423,18 @@ pub(super) async fn search_batch_inner(
     lang: Option<&crate::search::Lang>,
 ) -> Value {
     let started = std::time::Instant::now();
-    let futures = queries
-        .iter()
-        .map(|query| search_read(daemon, query, max, intent, read, lang));
-    let outcomes = futures_util::future::join_all(futures).await;
+    let outcomes = if crate::config::cfg().search.sequential {
+        let mut out = Vec::with_capacity(queries.len());
+        for query in queries {
+            out.push(search_read(daemon, query, max, intent, read, lang).await);
+        }
+        out
+    } else {
+        let futures = queries
+            .iter()
+            .map(|query| search_read(daemon, query, max, intent, read, lang));
+        futures_util::future::join_all(futures).await
+    };
     let ok = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
     if ok == 0 {
         let errors = queries
@@ -283,7 +442,13 @@ pub(super) async fn search_batch_inner(
             .zip(outcomes.iter())
             .filter_map(|(query, outcome)| match outcome {
                 Ok(_) => None,
-                Err(failure) => Some(json!({"query": query, "error": failure.cause})),
+                Err(failure) => {
+                    let mut entry = json!({"query": query, "error": failure.cause});
+                    if let Some(src) = byok_failure_source(&failure.byok) {
+                        entry["sources"] = json!([src]);
+                    }
+                    Some(entry)
+                }
             })
             .collect::<Vec<_>>();
         let kind = batch_failure_kind(outcomes.iter().filter_map(|outcome| match outcome {
@@ -353,12 +518,16 @@ pub(super) async fn search_batch_inner(
             }
             Err(failure) => {
                 markdown.push_str(&format!("{heading}\nFailed : {}", failure.cause));
-                searches.push(json!({
+                let mut entry = json!({
                     "ok": false,
                     "query": query,
                     "error": failure.cause,
                     "results": [],
-                }));
+                });
+                if let Some(src) = byok_failure_source(&failure.byok) {
+                    entry["sources"] = json!([src]);
+                }
+                searches.push(entry);
                 diagnostics.push(json!({"query": query, "error": failure.cause}));
             }
         }
@@ -426,7 +595,7 @@ pub(super) async fn search_outcome(
     if let Some(problem) = search::validate_query(query) {
         return Err(SearchFailure {
             cause: problem,
-            byok_tried: false,
+            byok: ByokFailureState::Unconfigured,
             kind: "permanent",
         });
     }
@@ -435,22 +604,25 @@ pub(super) async fn search_outcome(
     daemon.byok.reload();
     let byok_configured = daemon.byok.is_configured();
     let local_first = daemon.byok.is_local_default();
+    let can_handle_lang = daemon.byok.can_handle_explicit_lang();
+    let lang_blocks_byok = lang.is_some() && !can_handle_lang;
 
     // BYOK-first mode: try providers, fall back to local. An explicit `lang`
-    // keeps the local language-aware path: a provider that does not accept the
-    // tag must not silently answer in its own locale.
+    // keeps the local language-aware path unless a language-aware provider
+    // (such as SearXNG via `[search] searxng_url`) is configured.
+    let byok_skipped_lang = byok_configured && !local_first && lang_blocks_byok;
     let mut byok_fail: Option<String> = None;
-    if byok_configured && !local_first && lang.is_none() {
-        match byok_search_cached(daemon, query, max, intent).await {
+    if byok_configured && !local_first && !lang_blocks_byok {
+        match byok_search_cached(daemon, query, max, intent, lang).await {
             Ok(out) => return Ok(out),
             Err(e) => {
                 if crate::config::cfg().debug.search {
                     crate::diag!("[byok] all providers exhausted, falling back to local: {e}");
                 }
-                // #285: keep the failure so the fallback result can
-                // say a provider was tried and why it failed; the
-                // result was otherwise indistinguishable from a run
-                // with no BYOK keys at all.
+                // #285: keep the failure so the fallback result (or total
+                // failure receipt, #477) says a provider was tried and why it
+                // failed; the result was otherwise indistinguishable from a
+                // run with no BYOK keys at all.
                 byok_fail = Some(e);
             }
         }
@@ -463,50 +635,138 @@ pub(super) async fn search_outcome(
         .await
     {
         Ok(mut out) => {
-            // #285: fold the BYOK failure into the source census, so a
-            // provider that was configured and did not answer is named
-            // beside the local sources instead of vanishing.
-            if let Some(e) = byok_fail {
-                out.report.insert(
-                    0,
-                    crate::search::EngineReport {
-                        cache_age_ms: None,
-                        engine: "byok".into(),
-                        profile: None,
-                        status: crate::search::byok::compact_failure(&e),
-                        hits: 0,
-                        ms: 0,
-                        egress: "byok".into(),
-                        requests: 0,
-                    },
-                );
-            }
+            // #285 / #472: fold a BYOK failure or explicit-lang bypass into the
+            // source census so a configured provider that did not answer is
+            // named beside the local sources instead of vanishing.
+            fold_byok_census(&mut out.report, byok_fail.as_deref(), byok_skipped_lang);
             Ok(out)
         }
         Err(e) => {
-            // Local failed : if BYOK is configured and we're in
-            // local-first mode, try BYOK as a last resort.
-            if byok_configured && local_first {
+            // Local failed : if BYOK is configured and we're in local-first
+            // mode, try BYOK as a last resort — unless an explicit `lang` was
+            // requested and no language-aware provider is configured (#472).
+            if byok_fallback_allowed(byok_configured, local_first, lang_blocks_byok) {
                 if crate::config::cfg().debug.search {
                     crate::diag!("[byok] local search failed, trying BYOK fallback: {e}");
                 }
-                match byok_search_cached(daemon, query, max, intent).await {
+                match byok_search_cached(daemon, query, max, intent, lang).await {
                     Ok(out) => Ok(out),
                     Err(e2) => Err(SearchFailure {
                         cause: format!("local ({e}); byok ({e2})"),
-                        byok_tried: true,
+                        byok: ByokFailureState::Failed {
+                            detail: e2,
+                            tried_first: false,
+                        },
                         kind: "transient",
                     }),
                 }
             } else {
-                Err(SearchFailure {
-                    cause: e.to_string(),
-                    byok_tried: false,
-                    kind: "transient",
-                })
+                Err(finalize_local_search_failure(
+                    &e.to_string(),
+                    byok_configured,
+                    lang_blocks_byok,
+                    byok_fail,
+                ))
             }
         }
     }
+}
+
+/// Fold a pre-local BYOK attempt failure (#285/#477) or explicit-lang bypass
+/// (#472/#477) into the `SearchFailure` produced when the local search fan-out
+/// fails completely and no post-local BYOK fallback runs.
+fn finalize_local_search_failure(
+    local_err: &str,
+    byok_configured: bool,
+    lang_blocks_byok: bool,
+    byok_fail: Option<String>,
+) -> SearchFailure {
+    if let Some(detail) = byok_fail {
+        SearchFailure {
+            cause: format!("byok ({detail}); local ({local_err})"),
+            byok: ByokFailureState::Failed {
+                detail,
+                tried_first: true,
+            },
+            kind: "transient",
+        }
+    } else if byok_configured && lang_blocks_byok {
+        SearchFailure {
+            cause: format!("{local_err}; byok skipped: explicit lang"),
+            byok: ByokFailureState::SkippedExplicitLang,
+            kind: "transient",
+        }
+    } else {
+        SearchFailure {
+            cause: local_err.to_string(),
+            byok: ByokFailureState::Unconfigured,
+            kind: "transient",
+        }
+    }
+}
+
+/// Produce the documented `sources` census record for a configured BYOK
+/// provider on the search failure path (#477), reusing [`fold_byok_census`]
+/// and [`crate::search::source_states`] so success and failure schemas stay
+/// identical. Returns `None` when no BYOK search provider is configured.
+pub(super) fn byok_failure_source(state: &ByokFailureState) -> Option<Value> {
+    let mut report = Vec::new();
+    match state {
+        ByokFailureState::Unconfigured => return None,
+        ByokFailureState::SkippedExplicitLang => fold_byok_census(&mut report, None, true),
+        ByokFailureState::Failed { detail, .. } => {
+            fold_byok_census(&mut report, Some(detail.as_str()), false);
+        }
+    }
+    let line = crate::search::source_states(&report).into_iter().next()?;
+    Some(json!({
+        "id": line.id,
+        "items": line.items,
+        "status": line.status,
+        "state": line.state,
+    }))
+}
+
+/// Record a configured BYOK provider that did not answer — either because it
+/// failed (#285) or because an explicit `lang` bypassed it (#472) — at the
+/// front of `report` so the receipt is distinguishable from an unconfigured
+/// keyless run.
+fn fold_byok_census(
+    report: &mut Vec<crate::search::EngineReport>,
+    byok_fail: Option<&str>,
+    byok_skipped_lang: bool,
+) {
+    let status = if let Some(e) = byok_fail {
+        crate::search::byok::compact_failure(e)
+    } else if byok_skipped_lang {
+        "skipped: explicit lang".into()
+    } else {
+        return;
+    };
+    report.insert(
+        0,
+        crate::search::EngineReport {
+            cache_age_ms: None,
+            engine: "byok".into(),
+            profile: None,
+            status,
+            hits: 0,
+            ms: 0,
+            egress: "byok".into(),
+            requests: 0,
+        },
+    );
+}
+
+/// Last-resort BYOK fallback after a local failure is only permitted when
+/// `local_first` is active, a provider is configured, and no explicit `lang`
+/// constrains the answer language (#472).
+fn byok_fallback_allowed(
+    byok_configured: bool,
+    local_first: bool,
+    has_explicit_lang: bool,
+) -> bool {
+    byok_configured && local_first && !has_explicit_lang
 }
 
 /// One BYOK acquisition with the shared search cache wrapped around
@@ -521,36 +781,46 @@ async fn byok_search_cached(
     query: &str,
     max: usize,
     intent: Option<Intent>,
+    lang: Option<&crate::search::Lang>,
 ) -> Result<crate::search::SearchOutcome, String> {
     let resolved = intent.unwrap_or_else(|| crate::search::intent::detect(query));
-    if let Some(hit) = daemon.searcher.byok_cache_get(query, resolved, max) {
+    if let Some(hit) = daemon
+        .searcher
+        .byok_cache_get_with_lang(query, resolved, max, lang)
+    {
         return Ok(hit);
     }
     // Single-flight on the byok cache key: two concurrent identical
     // queries share one provider round-trip instead of both missing
     // the cache and both billing the metered provider.
-    let key = daemon.searcher.byok_flight_key(query, resolved);
+    let key = daemon
+        .searcher
+        .byok_flight_key_with_lang(query, resolved, lang);
     let d2 = Arc::clone(daemon);
     let q2 = query.to_string();
+    let lang_owned = lang.cloned();
     daemon
         .searcher
-        .byok_flight(key, query, resolved, max, async move {
+        .byok_flight(key, query, resolved, max, lang, async move {
             let daemon = d2;
             let query = q2.as_str();
+            let lang_ref = lang_owned.as_ref();
             // Fetch the provider's FULL top slice (12) regardless of
-            // the caller's ask, cache that, then truncate: caching
-            // the truncated outcome meant a first search at max=2
-            // served every later larger request a 2-row slice as
-            // cached: true (the local path fixed this same bug).
-            let mut out = daemon.byok.search(query, 12, intent).await?;
-            // Store the provider's own top slice before site:
-            // filtering, so a later hit filters on serve exactly as
-            // the miss path does.
-            daemon.searcher.byok_cache_put(query, &out);
-            // Issue #190: site: queries reach BYOK results too, and
-            // prewarm only the rows that survive the filter (law 5:
-            // zero added latency).
+            // the caller's ask, cache that, then filter & truncate.
+            let mut out = daemon
+                .byok
+                .search_with_lang(query, 12, intent, lang_ref)
+                .await?;
+            // Store the provider's own top slice before operator
+            // filtering, so a later cache hit filters on serve identically.
+            daemon
+                .searcher
+                .byok_cache_put_with_lang(query, &out, lang_ref);
+            // Issue #190 + filter parity: apply site:/intitle:/filetype:
+            // BEFORE truncating to `max`, matching the cache-hit path.
             crate::search::site_filter(query, &mut out.results);
+            crate::search::query::intitle_filter(query, &mut out.results);
+            crate::search::query::filetype_filter(query, &mut out.results);
             out.results.truncate(max.clamp(1, 12));
             daemon.searcher.spawn_prewarm(&out.results);
             Ok(out)
@@ -829,5 +1099,161 @@ mod search_output_contract_tests {
         assert_eq!(debug["results"][0]["title"], "Visible in markdown");
         assert_eq!(debug["results"][0]["url"], "https://example.com/answer");
         assert_eq!(debug["results"][0]["snippet"], "Evidence belongs to text");
+        // #472: model metadata and debug metadata agree on `provider`.
+        assert_eq!(state["provider"], "keyless");
+        assert_eq!(debug["provider"], "keyless");
+    }
+
+    #[test]
+    fn issue_472_explicit_lang_byok_bypass_is_named_and_fallback_respects_lang() {
+        use super::{byok_fallback_allowed, fold_byok_census};
+
+        let mut report = vec![crate::search::EngineReport {
+            cache_age_ms: None,
+            engine: "bing".into(),
+            profile: None,
+            status: "ok".into(),
+            hits: 5,
+            ms: 400,
+            egress: "direct".into(),
+            requests: 1,
+        }];
+        // Regression: BYOK-first skipped because of explicit `lang` surfaces in
+        // both the JSON `sources` census (`state: "not asked"`) and the
+        // Markdown census line.
+        fold_byok_census(&mut report, None, true);
+        let states = crate::search::source_states(&report);
+        let byok = states
+            .iter()
+            .find(|s| s.id == "byok")
+            .expect("byok entry must appear in sources");
+        assert_eq!(byok.status, "skipped: explicit lang");
+        assert_eq!(byok.state, "not asked");
+        let md_census = crate::search::census(&report);
+        assert!(
+            md_census.contains("byok — skipped: explicit lang"),
+            "markdown census must disclose bypass: {md_census}"
+        );
+
+        // Negative: unconfigured BYOK emits no `byok` entry.
+        let mut unconfigured = vec![report[1].clone()];
+        fold_byok_census(&mut unconfigured, None, false);
+        assert!(!unconfigured.iter().any(|r| r.engine == "byok"));
+
+        // Regression + negative for local-first last-resort BYOK fallback:
+        // allowed without explicit lang, forbidden when explicit lang is set.
+        assert!(byok_fallback_allowed(true, true, false));
+        assert!(!byok_fallback_allowed(true, true, true));
+        assert!(!byok_fallback_allowed(false, true, false));
+        assert!(!byok_fallback_allowed(true, false, false));
+    }
+
+    #[test]
+    fn issue_477_search_failure_receipt_preserves_byok_census_across_all_modes() {
+        use super::{ByokFailureState, finalize_local_search_failure};
+        use crate::mcp::server::errors::search_error;
+
+        let local_err = "http: search: all engines failed : bing:net, ddg:net";
+
+        // Case A/D: unconfigured BYOK keeps the clean unconfigured envelope and
+        // recommends `donsetch keys add`.
+        let uncfg = finalize_local_search_failure(local_err, false, true, None);
+        assert_eq!(uncfg.byok, ByokFailureState::Unconfigured);
+        let uncfg_v = search_error("q", &uncfg.cause, &uncfg.byok, uncfg.kind);
+        let uncfg_sc = &uncfg_v["structuredContent"];
+        assert!(uncfg_sc.get("sources").is_none());
+        assert_eq!(uncfg_sc["escalation"].as_array().unwrap().len(), 1);
+        assert!(
+            uncfg_sc["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("donsetch keys add")
+        );
+
+        // Cases B & C: configured BYOK (both BYOK-first and local-first) skipped
+        // by explicit `lang` emits the documented `sources` census record,
+        // names the skip in `cause` and `escalation`, and NEVER asks to add a key.
+        let skipped = finalize_local_search_failure(local_err, true, true, None);
+        assert_eq!(skipped.byok, ByokFailureState::SkippedExplicitLang);
+        assert!(skipped.cause.contains("byok skipped: explicit lang"));
+        let skip_v = search_error("q", &skipped.cause, &skipped.byok, skipped.kind);
+        let skip_sc = &skip_v["structuredContent"];
+        assert_eq!(skip_sc["sources"][0]["id"], "byok");
+        assert_eq!(skip_sc["sources"][0]["status"], "skipped: explicit lang");
+        assert_eq!(skip_sc["sources"][0]["state"], "not asked");
+        assert_eq!(skip_sc["escalation"].as_array().unwrap().len(), 2);
+        assert_eq!(skip_sc["escalation"][1]["stage"], "byok");
+        assert_eq!(skip_sc["escalation"][1]["outcome"], "skipped");
+        assert!(
+            !skip_sc["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("donsetch keys add"),
+            "configured key must not tell caller to add a key: {}",
+            skip_sc["next_action"]
+        );
+
+        // Case E: BYOK-first provider attempted and failed, then local failed.
+        let byok_err = "all keys exhausted: tavily: network: error sending request".to_string();
+        let failed_first =
+            finalize_local_search_failure(local_err, true, false, Some(byok_err.clone()));
+        assert_eq!(
+            failed_first.byok,
+            ByokFailureState::Failed {
+                detail: byok_err.clone(),
+                tried_first: true,
+            }
+        );
+        assert!(
+            failed_first
+                .cause
+                .contains("byok (all keys exhausted: tavily")
+        );
+        assert!(failed_first.cause.contains("local ("));
+        let fail_e = search_error(
+            "q",
+            &failed_first.cause,
+            &failed_first.byok,
+            failed_first.kind,
+        );
+        let sc_e = &fail_e["structuredContent"];
+        assert_eq!(sc_e["sources"][0]["id"], "byok");
+        assert_eq!(sc_e["sources"][0]["state"], "failed");
+        assert!(
+            sc_e["sources"][0]["status"]
+                .as_str()
+                .unwrap()
+                .contains("tavily")
+        );
+        assert_eq!(sc_e["escalation"][0]["stage"], "byok");
+        assert_eq!(sc_e["escalation"][1]["stage"], "search");
+        assert!(
+            !sc_e["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("donsetch keys add")
+        );
+
+        // Case F: local-first failed, then BYOK fallback attempted and failed.
+        let fail_f = search_error(
+            "q",
+            &format!("local ({local_err}); byok ({byok_err})"),
+            &ByokFailureState::Failed {
+                detail: byok_err,
+                tried_first: false,
+            },
+            "transient",
+        );
+        let sc_f = &fail_f["structuredContent"];
+        assert_eq!(sc_f["sources"][0]["id"], "byok");
+        assert_eq!(sc_f["sources"][0]["state"], "failed");
+        assert_eq!(sc_f["escalation"][0]["stage"], "search");
+        assert_eq!(sc_f["escalation"][1]["stage"], "byok");
+        assert!(
+            !sc_f["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("donsetch keys add")
+        );
     }
 }

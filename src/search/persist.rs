@@ -83,10 +83,7 @@ pub(crate) fn save_cache_disk(cache: &CacheMap) {
         })
         .collect();
     if let Ok(json) = serde_json::to_string(&entries) {
-        let tmp = path.with_extension("tmp");
-        if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(tmp, path);
-        }
+        let _ = crate::config::write_private_atomic(&path, json.as_bytes());
     }
 }
 
@@ -107,22 +104,10 @@ pub(crate) fn load_cache_disk() -> CacheMap {
     };
     let now_wall = now_unix();
     for (key, written, results, total, reports, quality) in entries {
-        // TTL is intent + recency keyed (the query text
-        // is the key's first segment). Keys carry a stable u8
-        // intent code; pre-code entries carry the Debug string and
-        // remap by name for one TTL generation.
-        let (qpart, ipart) = key.rsplit_once('|').unwrap_or((key.as_str(), ""));
-        let intent = if let Ok(code) = ipart.parse::<u8>() {
-            Intent::from_code(code)
-        } else {
-            match ipart {
-                "News" => Intent::News,
-                "Code" => Intent::Code,
-                "Paper" => Intent::Paper,
-                "Entity" => Intent::Entity,
-                _ => Intent::Web,
-            }
-        };
+        // TTL is intent + recency keyed. Handles both modern keys
+        // (`{query}|{intent}|lang={tag}` / `byok|{query}|{intent}|lang={tag}`)
+        // and legacy two-part keys (`{query}|{intent}` / `byok|{query}|{intent}`).
+        let (qpart, intent) = super::parse_cache_key(&key);
         if !key.starts_with("byok|") && quality.confidence != super::quality::Confidence::High {
             continue;
         }
@@ -280,10 +265,7 @@ pub(crate) fn save_health_disk(
     let Ok(json) = serde_json::to_string(&disk) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-        let _ = std::fs::rename(tmp, path);
-    }
+    let _ = crate::config::write_private_atomic(&path, json.as_bytes());
 }
 
 /// Dirty-flag wrapper: skips the disk write entirely when no health
@@ -425,10 +407,7 @@ pub(crate) fn save_quality_disk(map: &QualityMap) {
     let Ok(json) = serde_json::to_string(&disk) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-        let _ = std::fs::rename(tmp, path);
-    }
+    let _ = crate::config::write_private_atomic(&path, json.as_bytes());
 }
 
 pub(crate) fn save_quality_disk_if_dirty(searcher: &super::Searcher, map: &QualityMap) {
@@ -555,10 +534,7 @@ pub(crate) fn save_outcome_disk(map: &OutcomeMap) {
     let Ok(json) = serde_json::to_string(&disk) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-        let _ = std::fs::rename(tmp, path);
-    }
+    let _ = crate::config::write_private_atomic(&path, json.as_bytes());
 }
 
 pub(crate) fn save_outcome_disk_if_dirty(searcher: &super::Searcher, map: &OutcomeMap) {

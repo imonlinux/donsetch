@@ -791,10 +791,15 @@ impl State {
         if cookies.is_empty() {
             return;
         }
-        let per_identity = Arc::make_mut(self.cookies.entry(host.to_string()).or_default())
-            .entry(identity.to_string())
-            .or_default();
-        for cookie in cookies {
+        let host = host.to_ascii_lowercase();
+        let now = now_unix();
+        for mut cookie in cookies {
+            let (bucket, normalized_domain) =
+                cookie_storage_target(&host, cookie.domain.as_deref());
+            cookie.domain = normalized_domain;
+            let per_identity = Arc::make_mut(self.cookies.entry(bucket.clone()).or_default())
+                .entry(identity.to_string())
+                .or_default();
             let new_path = cookie.path.as_deref().unwrap_or("/");
             match per_identity.iter_mut().find(|known| {
                 known.name == cookie.name && known.path.as_deref().unwrap_or("/") == new_path
@@ -802,26 +807,163 @@ impl State {
                 Some(slot) => *slot = cookie,
                 None => per_identity.push(cookie),
             }
+            // Drop expired entries so a stale token is never presented.
+            per_identity.retain(|c| c.expires_unix.map(|at| at > now).unwrap_or(true));
+            if per_identity.is_empty() {
+                if let Some(map) = self.cookies.get_mut(&bucket) {
+                    Arc::make_mut(map).remove(identity);
+                    if map.is_empty() {
+                        self.cookies.remove(&bucket);
+                    }
+                }
+            }
         }
-        // Drop expired entries so a stale token is never presented.
-        let now = now_unix();
-        per_identity.retain(|cookie| cookie.expires_unix.map(|at| at > now).unwrap_or(true));
     }
 
-    /// Cookies this identity may spend on this host right now.
+    /// Drop every cookie `identity` holds for `host` (including same-site
+    /// parent-domain cookies covering `host`).
+    pub fn forget_cookies(&mut self, host: &str, identity: &str) {
+        let host = host.to_ascii_lowercase();
+        if let Some(per_identity) = self.cookies.get_mut(&host) {
+            Arc::make_mut(per_identity).remove(identity);
+            if per_identity.is_empty() {
+                self.cookies.remove(&host);
+            }
+        }
+        for parent in parent_domains_same_site(&host) {
+            if let Some(per_identity) = self.cookies.get_mut(&parent) {
+                if let Some(cookies) = Arc::make_mut(per_identity).get_mut(identity) {
+                    cookies.retain(|c| !cookie_domain_matches(c.domain.as_deref(), &parent, &host));
+                }
+                Arc::make_mut(per_identity).retain(|_, list| !list.is_empty());
+                if per_identity.is_empty() {
+                    self.cookies.remove(&parent);
+                }
+            }
+        }
+    }
+
+    /// Count stored cookies across every identity for `host` (including
+    /// covering same-site parent-domain cookies).
+    pub fn count_cookies_for_host(&self, host: &str) -> usize {
+        let host = host.to_ascii_lowercase();
+        let mut count = self
+            .cookies
+            .get(&host)
+            .map(|per_id| per_id.values().map(Vec::len).sum::<usize>())
+            .unwrap_or(0);
+        for parent in parent_domains_same_site(&host) {
+            if let Some(per_identity) = self.cookies.get(&parent) {
+                for cookies in per_identity.values() {
+                    count += cookies
+                        .iter()
+                        .filter(|c| cookie_domain_matches(c.domain.as_deref(), &parent, &host))
+                        .count();
+                }
+            }
+        }
+        count
+    }
+
+    /// Count mined replay contracts stored for `host`.
+    pub fn count_contracts_for_host(&self, host: &str) -> usize {
+        let host = host.to_ascii_lowercase();
+        self.origins
+            .get(&host)
+            .map(|origin| origin.contracts.len())
+            .unwrap_or(0)
+    }
+
+    /// Return `(cookies_count, contracts_count)` for every host that currently
+    /// holds cookies or mined replay contracts in this state.
+    pub fn host_inventory(&self) -> BTreeMap<String, (usize, usize)> {
+        let mut hosts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (host, origin) in &self.origins {
+            if !origin.contracts.is_empty() {
+                hosts.insert(host.clone());
+            }
+        }
+        for (host, per_id) in &self.cookies {
+            if per_id.values().any(|list| !list.is_empty()) {
+                hosts.insert(host.clone());
+            }
+        }
+        let mut out = BTreeMap::new();
+        for host in hosts {
+            let cookies = self.count_cookies_for_host(&host);
+            let contracts = self.count_contracts_for_host(&host);
+            if cookies > 0 || contracts > 0 {
+                out.insert(host, (cookies, contracts));
+            }
+        }
+        out
+    }
+
+    /// Drop all cookies across every identity for `host` (and covering same-site
+    /// parent-domain cookies), returning how many cookies were removed. Used by
+    /// `donsetch browser reset [host]`.
+    pub fn forget_all_cookies_for_host(&mut self, host: &str) -> usize {
+        let host = host.to_ascii_lowercase();
+        let mut removed = self
+            .cookies
+            .remove(&host)
+            .map(|per_id| per_id.values().map(Vec::len).sum::<usize>())
+            .unwrap_or(0);
+        for parent in parent_domains_same_site(&host) {
+            if let Some(per_identity) = self.cookies.get_mut(&parent) {
+                let map = Arc::make_mut(per_identity);
+                for cookies in map.values_mut() {
+                    let before = cookies.len();
+                    cookies.retain(|c| !cookie_domain_matches(c.domain.as_deref(), &parent, &host));
+                    removed += before.saturating_sub(cookies.len());
+                }
+                map.retain(|_, list| !list.is_empty());
+                if map.is_empty() {
+                    self.cookies.remove(&parent);
+                }
+            }
+        }
+        removed
+    }
+
+    /// Drop every mined replay contract for `host` and clear `route = "replay"`,
+    /// returning how many contracts were removed. Leaves cookies untouched (#496).
+    pub fn forget_contracts_for_host(&mut self, host: &str) -> usize {
+        let host = host.to_ascii_lowercase();
+        if let Some(origin) = self.origin_get_mut(&host) {
+            let removed = origin.contracts.len();
+            origin.contracts.clear();
+            if origin.route.as_deref() == Some("replay") {
+                origin.route = None;
+            }
+            removed
+        } else {
+            0
+        }
+    }
+
+    /// Drop every mined replay contract across all origins and clear
+    /// `route = "replay"`, leaving every host's cookies untouched (#496).
+    pub fn forget_all_contracts(&mut self) -> usize {
+        let hosts: Vec<String> = self
+            .origins
+            .iter()
+            .filter(|(_, o)| !o.contracts.is_empty() || o.route.as_deref() == Some("replay"))
+            .map(|(h, _)| h.clone())
+            .collect();
+        let mut removed = 0;
+        for host in hosts {
+            removed += self.forget_contracts_for_host(&host);
+        }
+        removed
+    }
+
+    /// Cookies this identity may spend on this host right now, including
+    /// RFC 6265 §5.1.3 domain-scoped cookies from same-site parent domains
+    /// (e.g. `.reuters.com` covering `www.reuters.com` and `api.reuters.com`),
+    /// never host-only cookies from another host.
     pub fn spendable(&self, host: &str, identity: &str) -> Vec<StoredCookie> {
-        let now = now_unix();
-        self.cookies
-            .get(host)
-            .and_then(|per_identity| per_identity.get(identity))
-            .map(|cookies| {
-                cookies
-                    .iter()
-                    .filter(|cookie| cookie.expires_unix.map(|at| at > now).unwrap_or(true))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        spendable_from_jar(&self.cookies, host, identity)
     }
 
     pub fn cookie_header(&self, host: &str, identity: &str) -> Option<String> {
@@ -829,27 +971,139 @@ impl State {
     }
 
     /// The `Cookie` header for one request to `url`: this identity's cookies
-    /// for its host, never a `Secure` one over plain HTTP, and only those whose
-    /// `Path` covers the request's path (RFC 6265 §5.1.4).
+    /// for its host (and covering same-site parent domains), never a `Secure`
+    /// one over plain HTTP, and only those whose `Path` covers the request's
+    /// path (RFC 6265 §5.1.4).
     pub fn cookie_header_for(&self, url: &str, identity: &str) -> Option<String> {
-        let parsed = url::Url::parse(url).ok()?;
-        let host = parsed.host_str()?.to_ascii_lowercase();
-        let secure = parsed.scheme() == "https";
-        let path = parsed.path();
-        let mut matched: Vec<StoredCookie> = self
-            .spendable(&host, identity)
-            .into_iter()
-            .filter(|cookie| secure || !cookie.secure)
-            .filter(|cookie| path_matches(cookie.path.as_deref(), path))
-            .collect();
-        // RFC 6265 §5.4: longer cookie paths come first.
-        matched.sort_by(|a, b| {
-            let la = a.path.as_deref().unwrap_or("/").len();
-            let lb = b.path.as_deref().unwrap_or("/").len();
-            lb.cmp(&la)
-        });
-        join_cookies(matched)
+        cookie_header_for_jar(&self.cookies, url, identity)
     }
+}
+
+/// Pure jar lookup used by both [`State::spendable`] and redirect-hop cookie
+/// callbacks without holding `&State` across a wire call.
+pub(crate) fn spendable_from_jar(
+    jar: &BTreeMap<String, Shared<BTreeMap<String, Vec<StoredCookie>>>>,
+    host: &str,
+    identity: &str,
+) -> Vec<StoredCookie> {
+    let host = host.to_ascii_lowercase();
+    let now = now_unix();
+    let mut out: Vec<StoredCookie> = Vec::new();
+    // Exact host first: both host-only and domain cookies stored directly here.
+    if let Some(cookies) = jar.get(&host).and_then(|per_id| per_id.get(identity)) {
+        for cookie in cookies {
+            if cookie.expires_unix.map(|at| at > now).unwrap_or(true) {
+                out.push(cookie.clone());
+            }
+        }
+    }
+    // Same-site parent domains (RFC 6265 §5.1.3): only domain-scoped cookies
+    // (`domain: Some(...)`), never host-only cookies from the parent.
+    for parent in parent_domains_same_site(&host) {
+        if let Some(cookies) = jar.get(&parent).and_then(|per_id| per_id.get(identity)) {
+            for cookie in cookies {
+                if !cookie.expires_unix.map(|at| at > now).unwrap_or(true) {
+                    continue;
+                }
+                if !cookie_domain_matches(cookie.domain.as_deref(), &parent, &host) {
+                    continue;
+                }
+                let path = cookie.path.as_deref().unwrap_or("/");
+                // Avoid duplicate (name, path) if the more-specific host already has one.
+                if out.iter().any(|seen| {
+                    seen.name == cookie.name && seen.path.as_deref().unwrap_or("/") == path
+                }) {
+                    continue;
+                }
+                out.push(cookie.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Pure `Cookie` header builder for a snapshotted jar map (cheap `Arc` clone).
+pub(crate) fn cookie_header_for_jar(
+    jar: &BTreeMap<String, Shared<BTreeMap<String, Vec<StoredCookie>>>>,
+    url: &str,
+    identity: &str,
+) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let secure = parsed.scheme() == "https";
+    let path = parsed.path();
+    let mut matched: Vec<StoredCookie> = spendable_from_jar(jar, &host, identity)
+        .into_iter()
+        .filter(|cookie| secure || !cookie.secure)
+        .filter(|cookie| path_matches(cookie.path.as_deref(), path))
+        .collect();
+    // RFC 6265 §5.4: longer cookie paths come first.
+    matched.sort_by(|a, b| {
+        let la = a.path.as_deref().unwrap_or("/").len();
+        let lb = b.path.as_deref().unwrap_or("/").len();
+        lb.cmp(&la)
+    });
+    join_cookies(matched)
+}
+
+/// Strict parent domains of `host` that remain within the same eTLD+1 site.
+/// Example: `api.shop.reuters.com` → `["shop.reuters.com", "reuters.com"]`.
+/// Never emits a bare TLD, public suffix (`co.uk`), or IP address.
+fn parent_domains_same_site(host: &str) -> Vec<String> {
+    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
+        return Vec::new();
+    }
+    let site = site_of(host);
+    let mut out = Vec::new();
+    let mut cur = host;
+    while cur != site {
+        let Some((_, rest)) = cur.split_once('.') else {
+            break;
+        };
+        if rest.is_empty() || site_of(rest) != site {
+            break;
+        }
+        out.push(rest.to_string());
+        cur = rest;
+    }
+    out
+}
+
+/// Validate a cookie's `Domain` attribute against the setting `host` (RFC 6265
+/// §5.1.3 + eTLD+1 boundary). Returns `(storage_bucket, normalized_domain)`.
+fn cookie_storage_target(host: &str, domain: Option<&str>) -> (String, Option<String>) {
+    let Some(raw) = domain.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (host.to_string(), None);
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
+        return (host.to_string(), None);
+    }
+    let norm = raw.trim_start_matches('.').to_ascii_lowercase();
+    if norm.is_empty() || !norm.contains('.') {
+        return (host.to_string(), None);
+    }
+    let host_covers = host == norm || host.ends_with(&format!(".{norm}"));
+    if !host_covers || site_of(&norm) != site_of(host) {
+        return (host.to_string(), None);
+    }
+    (norm.clone(), Some(format!(".{norm}")))
+}
+
+/// True when a cookie stored under `stored_host` with `cookie_domain` may be
+/// sent to `request_host` (RFC 6265 §5.1.3).
+fn cookie_domain_matches(
+    cookie_domain: Option<&str>,
+    stored_host: &str,
+    request_host: &str,
+) -> bool {
+    let Some(raw) = cookie_domain.map(str::trim).filter(|s| !s.is_empty()) else {
+        return stored_host == request_host;
+    };
+    let norm = raw.trim_start_matches('.').to_ascii_lowercase();
+    if norm.is_empty() || !norm.contains('.') || site_of(&norm) != site_of(request_host) {
+        return false;
+    }
+    request_host == norm || request_host.ends_with(&format!(".{norm}"))
 }
 
 /// The site a host belongs to, for ordering priors only: its last two labels,
@@ -1667,5 +1921,169 @@ mod tests {
             }],
         );
         assert_eq!(state.cookie_header_for("https://f.test/", "chrome"), None);
+    }
+
+    #[test]
+    fn domain_cookies_share_across_same_site_subdomains_and_never_leak_host_only_or_psl() {
+        let mut state = State::default();
+        // Domain-scoped cookie set on www.reuters.com covers apex, www, and api subdomains.
+        state.store_cookies(
+            "www.reuters.com",
+            "chrome-local",
+            vec![
+                StoredCookie {
+                    name: "datadome".into(),
+                    value: "clear123".into(),
+                    domain: Some(".reuters.com".into()),
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: true,
+                },
+                StoredCookie {
+                    name: "www_only".into(),
+                    value: "1".into(),
+                    domain: None,
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: false,
+                },
+            ],
+        );
+        // Host-only cookie set on apex must NOT leak to api subdomain.
+        state.store_cookies(
+            "reuters.com",
+            "chrome-local",
+            vec![StoredCookie {
+                name: "apex_only".into(),
+                value: "2".into(),
+                domain: None,
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
+                http_only: false,
+            }],
+        );
+        let api_hdr = state
+            .cookie_header_for("https://api.reuters.com/v2/feed", "chrome-local")
+            .expect("api subdomain receives .reuters.com cookie");
+        assert!(api_hdr.contains("datadome=clear123"), "{api_hdr}");
+        assert!(!api_hdr.contains("www_only"), "{api_hdr}");
+        assert!(!api_hdr.contains("apex_only"), "{api_hdr}");
+
+        let apex_hdr = state
+            .cookie_header_for("https://reuters.com/", "chrome-local")
+            .expect("apex receives .reuters.com + apex_only");
+        assert!(apex_hdr.contains("datadome=clear123"), "{apex_hdr}");
+        assert!(apex_hdr.contains("apex_only=2"), "{apex_hdr}");
+        assert!(!apex_hdr.contains("www_only"), "{apex_hdr}");
+
+        // Forged public-suffix (.co.uk) and cross-site (.other.com) cookies stay host-only.
+        state.store_cookies(
+            "bbc.co.uk",
+            "chrome-local",
+            vec![StoredCookie {
+                name: "psl_bad".into(),
+                value: "x".into(),
+                domain: Some(".co.uk".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: false,
+                http_only: false,
+            }],
+        );
+        state.store_cookies(
+            "www.reuters.com",
+            "chrome-local",
+            vec![StoredCookie {
+                name: "cross_bad".into(),
+                value: "y".into(),
+                domain: Some(".other.com".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: false,
+                http_only: false,
+            }],
+        );
+        assert_eq!(
+            state.cookie_header_for("https://news.co.uk/", "chrome-local"),
+            None
+        );
+        assert_eq!(
+            state.cookie_header_for("https://other.com/", "chrome-local"),
+            None
+        );
+
+        // Resetting www.reuters.com clears both host-only and covering .reuters.com cookies.
+        assert!(state.forget_all_cookies_for_host("www.reuters.com") >= 1);
+        assert_eq!(
+            state.cookie_header_for("https://api.reuters.com/", "chrome-local"),
+            None
+        );
+    }
+
+    #[test]
+    fn selective_contract_reset_keeps_host_cookies_intact() {
+        let dir = std::env::temp_dir().join(format!("dst-reset-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let session = crate::Session::at(&path);
+        session.learn_cookies(
+            "www.reddit.com",
+            "chrome-local",
+            vec![StoredCookie {
+                name: "reddit_session".into(),
+                value: "val123".into(),
+                domain: Some(".reddit.com".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+            }],
+        );
+        let contract = crate::MinedContract {
+            host: "www.reddit.com".into(),
+            identity: "chrome-local".into(),
+            shape: "/r/*/comments/*".into(),
+            kind: crate::BlueprintKind::Collection,
+            method: "GET".into(),
+            url: "https://www.reddit.com/svc/shreddit/comments/{{1}}".into(),
+            item_keys: vec!["body".into()],
+            sample: vec!["Hello".into()],
+            mined_unix: now_unix(),
+            last_ok_unix: now_unix(),
+            ..Default::default()
+        };
+        session.learn_contract(contract);
+        assert_eq!(session.contract_count_for_host("www.reddit.com"), 1);
+
+        // --keep-cookies / --contracts removes the contract and preserves cookies (#496).
+        let counts = session.reset_host_opts("www.reddit.com", true);
+        assert_eq!(counts.contracts_removed, 1);
+        assert_eq!(counts.cookies_removed, 0);
+        assert_eq!(counts.cookies_kept, 1);
+        assert_eq!(session.contract_count_for_host("www.reddit.com"), 0);
+        assert_eq!(
+            session.cookie_names("www.reddit.com", "chrome-local"),
+            vec!["reddit_session"]
+        );
+
+        // Reloading from disk confirms persistence across processes.
+        let reloaded = crate::Session::at(&path);
+        assert_eq!(reloaded.contract_count_for_host("www.reddit.com"), 0);
+        assert_eq!(
+            reloaded.cookie_names("www.reddit.com", "chrome-local"),
+            vec!["reddit_session"]
+        );
+
+        // Negative: default reset (`keep_cookies = false`) still removes cookies.
+        let full = reloaded.reset_host_opts("www.reddit.com", false);
+        assert_eq!(full.cookies_removed, 1);
+        assert!(reloaded
+            .cookie_names("www.reddit.com", "chrome-local")
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

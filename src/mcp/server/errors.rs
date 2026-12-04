@@ -99,6 +99,8 @@ pub(super) fn verdict_error(verdict: Verdict, status: u16, url: &str) -> String 
             "not found: {url} is a \"page not found\" page (the server answered HTTP {status}, but the page says the content does not exist)"
         ),
         Verdict::SoftNotFound => format!("not found: {url} returned HTTP {status}"),
+        Verdict::Empty => format!("empty response: {url} returned HTTP {status} with no content"),
+        Verdict::ServerError => format!("server error: {url} returned HTTP {status}"),
         Verdict::Blocked => {
             // 403/429 without challenge markers = upstream block, not a bot wall.
             match status {
@@ -170,7 +172,14 @@ pub(super) fn search_batch_deadline_error(queries: &[String]) -> Value {
     )
 }
 
-pub(super) fn search_error(query: &str, cause: &str, byok_tried: bool, kind: &str) -> Value {
+pub(super) fn search_error(
+    query: &str,
+    cause: &str,
+    byok: &super::search_tool::ByokFailureState,
+    kind: &str,
+) -> Value {
+    use super::search_tool::{ByokFailureState, byok_failure_source};
+
     if kind == "permanent" {
         // validate_query rejected the query before any engine or
         // provider was ever contacted : no escalation trace to show,
@@ -186,27 +195,52 @@ pub(super) fn search_error(query: &str, cause: &str, byok_tried: bool, kind: &st
         );
     }
     let mut trace = Trace::default();
-    trace.step("search", "engines", "error", 0);
-    if byok_tried {
-        trace.step("byok", "providers", "error", 0);
+    match byok {
+        ByokFailureState::Unconfigured => {
+            trace.step("search", "engines", "error", 0);
+        }
+        ByokFailureState::SkippedExplicitLang => {
+            trace.step("search", "engines", "error", 0);
+            trace.step("byok", "providers", "skipped", 0);
+        }
+        ByokFailureState::Failed {
+            tried_first: true, ..
+        } => {
+            trace.step("byok", "providers", "error", 0);
+            trace.step("search", "engines", "error", 0);
+        }
+        ByokFailureState::Failed {
+            tried_first: false, ..
+        } => {
+            trace.step("search", "engines", "error", 0);
+            trace.step("byok", "providers", "error", 0);
+        }
     }
     let mut hint = String::from(
         "all engines failed : transient in most cases: retry once, then simplify the query",
     );
-    if !byok_tried {
-        hint.push_str(
-            "; if repeated, add an API key provider (donsetch keys add) for a fallback path",
-        );
+    match byok {
+        ByokFailureState::Unconfigured => {
+            hint.push_str(
+                "; if repeated, add an API key provider (donsetch keys add) for a fallback path",
+            );
+        }
+        ByokFailureState::SkippedExplicitLang => {
+            hint.push_str(
+                " (configured BYOK provider was skipped due to explicit lang; omit lang or configure search.searxng_url to use a provider)",
+            );
+        }
+        ByokFailureState::Failed { .. } => {}
     }
-    tool_error_structured(
-        format!("search: {cause}"),
-        "transient",
-        Some(json!({
-            "query": query,
-            "escalation": trace.value(),
-            "next_action": hint,
-        })),
-    )
+    let mut structured = json!({
+        "query": query,
+        "escalation": trace.value(),
+        "next_action": hint,
+    });
+    if let Some(src) = byok_failure_source(byok) {
+        structured["sources"] = json!([src]);
+    }
+    tool_error_structured(format!("search: {cause}"), "transient", Some(structured))
 }
 
 pub(super) fn tool_error(message: impl Into<String>) -> Value {
@@ -340,6 +374,8 @@ pub(super) fn error_code(msg: &str, structured: Option<&Value>) -> Cow<'static, 
         _ if m.contains("anti-bot challenge that did not clear") => "wall.challenge_unsolved",
         _ if m.contains("navigation and login chrome") => "wall.empty_shell",
         _ if m.contains("captcha") => "wall.captcha",
+        _ if v == "Empty" || m.starts_with("empty response:") => "content.empty",
+        _ if v == "ServerError" || m.starts_with("server error:") => "server.error",
         _ if v.starts_with("Challenge") => "wall.challenge",
         _ if v == "Blocked" => "wall.blocked",
         _ if v == "Paywall" => "wall.paywall",
@@ -351,6 +387,19 @@ pub(super) fn error_code(msg: &str, structured: Option<&Value>) -> Cow<'static, 
         _ if m.contains("tls handshake aborted") || m.contains("tls handshake cut short") => {
             "tls.egress"
         }
+        _ if m.contains("tls connection failed") || m.contains("tls handshake failed") => {
+            "network.tls"
+        }
+        _ if m.contains("connection reset")
+            || m.contains("connection refused")
+            || m.contains("network error:") =>
+        {
+            "network.io"
+        }
+        _ if m.contains("server closed the connection") || m.contains("http protocol error:") => {
+            "network.http"
+        }
+        _ if m.contains("too many redirects") => "network.redirects",
         _ if m.contains("extraction failed") || m.contains("no content") => "content.extract",
         _ if m.contains("cloak") => "cloak.suspected",
         _ => "content.extract",
@@ -569,6 +618,12 @@ pub(super) fn next_action_for(verdict: Option<Verdict>, status: u16, kind: &str)
         Some(Verdict::SoftNotFound) => {
             "verify the URL (typo? deleted page?) : or web_search the page title to find the moved copy".into()
         }
+        Some(Verdict::Empty) => {
+            "endpoint returned an empty body (no extractable content) : verify the URL or use an endpoint that returns a document".into()
+        }
+        Some(Verdict::ServerError) => {
+            "upstream server error (5xx) : transient origin failure, retry later or check another source".into()
+        }
         // A human check is answered before this (it has its own message):
         // here the site refused every client identity tried, or served a
         // challenge none of them cleared.
@@ -652,13 +707,24 @@ impl Trace {
     pub(super) fn value(&self) -> Value {
         Value::Array(self.steps.clone())
     }
+
+    /// Did this call already record `stage`/`action`? Used to keep a second,
+    /// paid attempt from repeating an answer a browser already produced.
+    pub(super) fn ran(&self, stage: &str, action: &str) -> bool {
+        self.steps.iter().any(|step| {
+            step.get("stage").and_then(Value::as_str) == Some(stage)
+                && step.get("action").and_then(Value::as_str) == Some(action)
+        })
+    }
 }
 
 /// Classify a wall verdict into an errorKind for CLI exit codes.
 pub(super) fn verdict_kind(v: Verdict, status: u16) -> &'static str {
     match v {
         Verdict::Challenge(_) | Verdict::AuthWall | Verdict::Paywall => "walled",
-        Verdict::Blocked if status == 429 || status == 503 => "transient",
+        Verdict::ServerError => "transient",
+        Verdict::Empty => "permanent",
+        Verdict::Blocked if status == 429 || (500..=599).contains(&status) => "transient",
         _ => "permanent",
     }
 }
@@ -698,6 +764,26 @@ pub(super) fn fetch_error_kind(e: &FetchError) -> &'static str {
             "tls.egress"
         }
         FetchError::Tls(msg) if crate::error::is_cert_verify_failure(msg) => "tls.verify",
+        FetchError::Tls(msg)
+            if {
+                let low = msg.to_ascii_lowercase();
+                low.contains("eof") || low.contains("reset") || low.contains("broken pipe")
+            } =>
+        {
+            "transient"
+        }
+        FetchError::Http(msg)
+            if {
+                let low = msg.to_ascii_lowercase();
+                low.contains("eof")
+                    || low.contains("closed")
+                    || low.contains("reset")
+                    || low.contains("broken pipe")
+                    || low.contains("stream")
+            } =>
+        {
+            "transient"
+        }
         // The operator chose the kind; the default below would silently
         // turn a `walled` rule into `permanent`.
         FetchError::Denied { kind, .. } => kind,
@@ -735,12 +821,27 @@ pub(super) fn fetch_error_code(e: &FetchError) -> Option<Cow<'static, str>> {
         // signal (DnsTimeout is transient).
         FetchError::Dns(_) | FetchError::DnsTimeout(_) => Some(Cow::Borrowed("network.dns")),
         FetchError::Ssrf(_) => Some(Cow::Borrowed("guard.ssrf")),
-        FetchError::SlowTransfer(_) => Some(Cow::Borrowed("network.timeout")),
+        FetchError::Timeout | FetchError::SlowTransfer(_) => Some(Cow::Borrowed("network.timeout")),
         FetchError::ProxyConfig(_) => Some(Cow::Borrowed("proxy.config")),
+        FetchError::TooManyRedirects => Some(Cow::Borrowed("network.redirects")),
+        FetchError::InvalidUrl(_) => Some(Cow::Borrowed("fetch.invalid")),
+        FetchError::Tls(msg)
+            if msg.starts_with("TLS handshake aborted")
+                || msg.starts_with("TLS handshake cut short") =>
+        {
+            Some(Cow::Borrowed("tls.egress"))
+        }
+        FetchError::Tls(msg) if crate::error::is_cert_verify_failure(msg) => {
+            Some(Cow::Borrowed("tls.verify"))
+        }
+        FetchError::Tls(_) => Some(Cow::Borrowed("network.tls")),
+        FetchError::Io(_) => Some(Cow::Borrowed("network.io")),
+        FetchError::Http(_) => Some(Cow::Borrowed("network.http")),
+        FetchError::Browser(_) => Some(Cow::Borrowed("browser.error")),
         FetchError::Denied { reason, .. } => {
             Some(Cow::Owned(crate::rules::policy_code(reason.as_deref())))
         }
-        _ => None,
+        FetchError::NonHttpRedirect(_) => None,
     }
 }
 
@@ -941,10 +1042,11 @@ mod stitch_tests {
     // exit code for a non-retryable input error.
     #[test]
     pub(super) fn search_error_permanent_has_no_false_escalation_trace() {
+        use super::super::search_tool::ByokFailureState;
         let v = search_error(
             "",
             "empty query : pass a non-empty query string",
-            false,
+            &ByokFailureState::Unconfigured,
             "permanent",
         );
         assert_eq!(v["errorKind"], "permanent");
@@ -956,7 +1058,13 @@ mod stitch_tests {
 
     #[test]
     pub(super) fn search_error_transient_keeps_engine_escalation_trace() {
-        let v = search_error("q", "all engines timed out", false, "transient");
+        use super::super::search_tool::ByokFailureState;
+        let v = search_error(
+            "q",
+            "all engines timed out",
+            &ByokFailureState::Unconfigured,
+            "transient",
+        );
         assert_eq!(v["errorKind"], "transient");
         assert!(v["structuredContent"].get("escalation").is_some());
     }

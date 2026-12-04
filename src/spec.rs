@@ -41,6 +41,10 @@ pub enum ParamKind {
     /// `--flag=<first>` both send `true`, and `--flag=<value>` sends any
     /// other string as itself.
     BoolOr(&'static [&'static str]),
+    /// JSON `true`/`false` or any non-empty string (e.g. a language code).
+    /// On the CLI, bare `--flag` sends `true` and `--flag=<value>` sends
+    /// either a boolean (`true`/`false`) or the string value.
+    BoolOrStr,
     /// JSON array of strings; CLI repeatable + comma-splittable.
     StrList,
     /// Bounded JSON array of strings; CLI repeatable + comma-splittable.
@@ -127,7 +131,7 @@ const FETCH_PARAMS: &[ParamSpec] = &[
         required: false,
         help: "Check that the page says something, without reading it. A phrase matches case-insensitively, whatever the spacing, line breaks, quote style, dash style or markdown emphasis; /regex/ (flags imsx) matches a pattern. Repeat the flag for up to 8 terms. The answer is one line per term: found, how often, in which sections (sN, as toc numbers them) with short excerpts; or not found, with a hint when the phrase's words are on the page apart. The verdict is MATCH, PARTIAL, NO MATCH, or UNVERIFIED when part of the page could not be read (a missing term may be there). Searches the whole page, or only --section. Not with --focus, --toc, --offset or --since-last.",
         mcp_help: Some(
-            "Presence check instead of reading: a phrase (case, spacing, quote/dash style and markdown emphasis ignored), a /regex/ (flags imsx), or a list of up to 8. Returns per term: found ×count, sections (sN) and excerpts; or not found, with a near-miss hint. Verdict match|partial|no_match|unverified (part of the page unread: absence proves nothing). Searches the whole page, or only section. Not with focus, toc, offset or since_last.",
+            "Presence check: phrase (case/spacing/emphasis ignored), /regex/ (imsx), or up to 8. Returns found ×count, sections (sN), excerpts, or near-miss hint. Verdict match|partial|no_match|unverified. Whole page or section; not with focus/toc/offset/since_last.",
         ),
     },
     ParamSpec {
@@ -138,7 +142,7 @@ const FETCH_PARAMS: &[ParamSpec] = &[
         required: false,
         help: "Return only the passages that answer a question or match keywords, best first, grouped under their section path (§sN · Heading › Sub). Paragraphs, list items, table rows (with the table header) and code are ranked separately; a section whose heading names the topic ranks all its passages. The header line counts the passages kept and names query words the page does not contain. No match returns the outline instead of the page. With --section, ranks inside that part.",
         mcp_help: Some(
-            "Question or keywords: returns only matching passages, best first, under their §sN section path, and names query words absent from the page. A miss returns the outline, never the whole page. With section, ranks inside that part.",
+            "Question or keywords: matching passages only, best first, under §sN path, naming absent query words. Miss returns outline. With section, ranks inside that part.",
         ),
     },
     ParamSpec {
@@ -193,7 +197,7 @@ const FETCH_PARAMS: &[ParamSpec] = &[
         required: false,
         help: "Keep the page's links. --links (or --links=urls) gives [text](https://...) with the real address, to cite a source, check where a link goes or follow it. --links=handles gives [text](handle) instead: a short L-handle that fetch accepts as its url, about half the tokens of the address. Off by default: link text only, which saves about a third of the tokens.",
         mcp_help: Some(
-            "Keep links. true or \"urls\": [text](real URL), to cite, check or follow a link. \"handles\": [text](L-handle), about half the tokens; a handle passed as url follows it. Off: link text only (~30% fewer tokens).",
+            "Keep links. true/\"urls\": [text](URL). \"handles\": [text](L-handle) (~50% tokens, usable as url). Off: text only (~30% fewer tokens).",
         ),
     },
     ParamSpec {
@@ -219,6 +223,35 @@ const FETCH_PARAMS: &[ParamSpec] = &[
         ),
     },
     ParamSpec {
+        name: "transcript",
+        flag: "transcript",
+        kind: ParamKind::BoolOrStr,
+        cli: CliKind::Flag,
+        required: false,
+        help: "For video pages (YouTube), fetch and append the timestamped transcript into a Transcript section (searchable by --focus, --must-contain, --section). Off by default so video cards stay compact; use --transcript for the default/English track or --transcript=<lang> (e.g. --transcript=es) for a specific language.",
+        mcp_help: Some(
+            "YouTube videos: append timestamped transcript (true for default/English, or lang code like \"es\"). Off by default to save tokens; views search it.",
+        ),
+    },
+    ParamSpec {
+        name: "tier2",
+        flag: "tier2",
+        kind: ParamKind::Enum(&["auto", "force", "off"]),
+        cli: CliKind::Flag,
+        required: false,
+        help: "Per-call browser render tier control: auto (default, escalate only when tier 1 hits a wall or unhydrated shell), force (render directly in the owned browser, skipping tier 1), or off (stay strictly local HTTP/V8 with zero browser cost).",
+        mcp_help: Some("Browser render: auto (wall/shell), force, or off (local only)."),
+    },
+    ParamSpec {
+        name: "lang",
+        flag: "lang",
+        kind: ParamKind::Str,
+        cli: CliKind::Flag,
+        required: false,
+        help: "Explicit BCP-47 locale for Accept-Language and browser locale emulation (e.g. en-US, de-DE, ja-JP). Overrides [persona] locale for this call.",
+        mcp_help: Some("Explicit BCP-47 locale (e.g. \"en-US\", \"de-DE\")."),
+    },
+    ParamSpec {
         name: "deadline_ms",
         flag: "deadline-ms",
         kind: ParamKind::Usize,
@@ -240,11 +273,11 @@ const REMOVED_FETCH_PARAMS: &[(&str, &str)] = &[
     ),
     (
         "tier",
-        "tier was removed: every web_fetch runs the local engine, with no browser tier",
+        "tier was removed: escalation is automatic — a page the local engine can only read as a wall or a shell is rendered once in the owned browser, then judged like any other page (`donsetch browser off` turns it off)",
     ),
     (
         "actions",
-        "actions was removed: every web_fetch runs the local engine, with no browser drive",
+        "actions was removed: the browser tier renders and reads only — it never clicks, types or signs in",
     ),
     ("shot", "shot was removed: use web_screenshot for captures"),
     (
@@ -300,7 +333,7 @@ const SEARCH_PARAMS: &[ParamSpec] = &[
         kind: ParamKind::Str,
         cli: CliKind::Flag,
         required: false,
-        help: "Optional language tag for the answer (en, uk, ne, pt-BR). It selects the language; a region subtag (uk-UA) is the only way to select a market. Omit for the English default on Latin-script queries; non-Latin queries send no language unless set.",
+        help: "Optional language tag for the answer (en, uk, ne, pt-BR). It selects the language; a region subtag (uk-UA) is the only way to select a market. Omit for the English default on Latin-script queries; non-Latin queries send no language unless set. An explicit lang uses local language-aware sources and bypasses configured BYOK providers for that call.",
         mcp_help: Some(
             "Optional BCP-47 language tag (en, uk, ne, pt-BR). It selects the answer language; a region subtag is the only way to select a market. Omit for the English default on Latin-script queries; no language or country is inferred from the query's script. An explicit lang uses the local language-aware sources; configured providers are bypassed for that call.",
         ),
@@ -341,12 +374,23 @@ const SEARCH_PARAMS: &[ParamSpec] = &[
     ParamSpec {
         name: "intent",
         flag: "intent",
-        kind: ParamKind::Enum(&["auto", "web", "code", "paper", "news", "entity"]),
+        kind: ParamKind::Enum(&["auto", "web", "code", "paper", "news", "entity", "image"]),
         cli: CliKind::Flag,
         required: false,
-        help: "auto (default) detects from query signals (code/tech tokens, paper terms, news words, who/what-is). Keyless mode adds that intent's first-party sources: code: GitHub, HN, StackExchange, MDN, and the crates.io, npm or PyPI record for a package name (`npm zod`, `cargo serde_json`); paper: OpenAlex, arXiv, Europe PMC for biomedical terms; news, or any query with a recent window (`this week`, `yesterday`): the Bing News wire, publisher feeds, GDELT, HN; entity: Wikipedia; web: general only. With a configured provider (donsetch keys) the provider replaces the fan-out: intent maps to its own filters and the keyless verticals do not join.",
+        help: "auto (default) detects from query signals (code/tech tokens, paper terms, news words, who/what-is). Keyless mode adds that intent's first-party sources: code: GitHub, HN, StackExchange, MDN, and the crates.io, npm or PyPI record for a package name (`npm zod`, `cargo serde_json`); paper: OpenAlex, arXiv, Europe PMC for biomedical terms; news, or any query with a recent window (`this week`, `yesterday`): the Bing News wire, publisher feeds, GDELT, HN; entity: Wikipedia; image: keyless Bing Images + DuckDuckGo Images + Wikimedia Commons returning ranked image URLs (explicit only; never auto-detected); web: general only. With a configured provider (donsetch keys) the provider replaces the fan-out: intent maps to its own filters and the keyless verticals do not join.",
         mcp_help: Some(
-            "auto (default) detects from the query. Keyless mode adds first-party sources: code: + GitHub, HN, StackExchange, MDN, crates.io/npm/PyPI for a package name; paper: + OpenAlex, arXiv, Europe PMC (biomedical); news or a recent window ('this week'): + news wire, publisher feeds, HN; entity: + Wikipedia; web: general only. With a configured provider, intent selects that provider's filters instead (one provider; the keyless verticals do not join).",
+            "auto (default) detects from the query. Keyless mode adds first-party sources: code: + GitHub, HN, StackExchange, MDN, crates.io/npm/PyPI for a package name; paper: + OpenAlex, arXiv, Europe PMC (biomedical); news or a recent window ('this week'): + news wire, publisher feeds, HN; entity: + Wikipedia; image: explicit-only Bing Images + DuckDuckGo Images + Wikimedia Commons returning ranked image URLs (pair with contact_sheet:true for an inline PNG grid); web: general only. With a configured provider, intent selects that provider's filters instead (one provider; the keyless verticals do not join).",
+        ),
+    },
+    ParamSpec {
+        name: "contact_sheet",
+        flag: "sheet",
+        kind: ParamKind::SetTrue,
+        cli: CliKind::Flag,
+        required: false,
+        help: "When intent is `image`, download top thumbnails and composite a rank-badged 3-column contact-sheet PNG (inline MCP image block, or save with `--out PATH` on the CLI).",
+        mcp_help: Some(
+            "With intent=\"image\", fetch top thumbnails (SSRF-guarded) and return an inline rank-badged 3-column contact-sheet PNG alongside the URLs.",
         ),
     },
 ];
@@ -627,8 +671,8 @@ pub static TOOLS: &[ToolSpec] = &[
         name: "web_fetch",
         cli_cmd: "fetch",
         summary: "Read a URL as markdown, or only the part you need (in-process JS, PDF, honest failures)",
-        description: "Read one URL, or up to 12 in parallel, as clean markdown: a web page (its scripts run in-process when it needs them), a PDF (scanned pages OCRed), a feed, or a JSON endpoint. Sites with a structured source (GitHub, Reddit, Stack Overflow, Wikipedia, npm/PyPI/crates.io and other registries, docs sites) come back from that source. Use web_search to find URLs and web_crawl for many pages of one site.\n\nViews, cheapest first. Every view reads the whole document and projects it, the same way for every kind of source:\n- must_contain: is it there? A phrase or /regex/, or up to 8 of them. Per term: found ×count, the sections it is in and excerpts; or not found, with a hint when a phrase's words are on the page apart. Verdict match, partial, no_match, or unverified when part of the page could not be read (a listing that loaded only some items, a document past the read limit), because then absence proves nothing. About 60 tokens instead of the page.\n- focus: where is it? Only the passages that answer the question, best first, grouped under their section path, each table row with its header. The header line names query words the page lacks. A miss returns the outline, never the page.\n- toc, then section: what is here, then one part. The outline numbers headings s1, s2, ... with sizes; section takes an id or heading text, subsections included; a miss returns the outline.\n- No view: the page.\nmax_chars caps the response (default 16000 characters); a cut-off response ends with next_offset, and the same call with offset continues it. For a url array max_chars is the batch total (default 48000). A paginated article names its next part in next_page.\n\nlinks keeps link targets: real URLs, or with \"handles\" short handles fetch accepts. since_last compares with your previous read of the URL and returns only what changed. image_text OCRs the first 4 content images into the document, so every view searches them. deadline_ms bounds the call.\n\nResponse: a leading [meta] JSON line, then the evidence. [meta] holds url (cite it), ok, content_ok, read_status (content, partial, thin, probe, focus, section, outline), content_complete, next_offset, next_page, the view's state (must_contain verdict and counts, focus passages kept of total, section id or not_found), changed, and on failure code, errorKind and next_action. Login walls, paywalls, bot walls and missing pages fail fast and name what stopped them. Transport and timing diagnostics live in _meta.",
-        mcp_description: "Read a page, PDF or feed as markdown, or only the part that answers the question. Text starts with [meta] JSON, then evidence; cite [meta].url. ok:false, content_ok:false or thin:true is unresolved: follow next_action.\nCheapest view first:\n1. Is X there? must_contain: per-term found ×count with sections and excerpts, or not found. unverified = part of the page was unread, so absence proves nothing.\n2. Where is X? focus: matching passages only, best first, under their section path; a miss returns the outline.\n3. Long page: toc (sN ids, sizes), then section=\"sN\".\n4. No view: the page. A cut-off response has next_offset: repeat the call with offset. next_page names a paginated article's next part.\nWalls (login, paywall, bot) fail fast and say which. Sites with a structured source (GitHub, Reddit, Stack Overflow, Wikipedia, registries) come back from it.",
+        description: "Read one URL, or up to 12 in parallel, as clean markdown: a web page (its scripts run in-process when it needs them), a PDF (scanned pages OCRed), a feed, or a JSON endpoint. Sites with a structured source (GitHub, Reddit, Stack Overflow, Wikipedia, npm/PyPI/crates.io and other registries, docs sites) come back from that source. Direct single-URL reads do not fetch or enforce robots.txt (use web_crawl, which enforces robots.txt by default, or configure [rules.url] for operator URL policy). Use web_search to find URLs and web_crawl for many pages of one site.\n\nViews, cheapest first. Every view reads the whole document and projects it, the same way for every kind of source:\n- must_contain: is it there? A phrase or /regex/, or up to 8 of them. Per term: found ×count, the sections it is in and excerpts; or not found, with a hint when a phrase's words are on the page apart. Verdict match, partial, no_match, or unverified when part of the page could not be read (a listing that loaded only some items, a document past the read limit), because then absence proves nothing. About 60 tokens instead of the page.\n- focus: where is it? Only the passages that answer the question, best first, grouped under their section path, each table row with its header. The header line names query words the page lacks. A miss returns the outline, never the page.\n- toc, then section: what is here, then one part. The outline numbers headings s1, s2, ... with sizes; section takes an id or heading text, subsections included; a miss returns the outline.\n- No view: the page.\nmax_chars caps the response (default 16000 characters); a cut-off response ends with next_offset, and the same call with offset continues it. For a url array max_chars is the batch total (default 48000). A paginated article names its next part in next_page.\n\nlinks keeps link targets: real URLs, or with \"handles\" short handles fetch accepts. since_last compares with your previous read of the URL and returns only what changed. image_text OCRs the first 4 content images into the document, so every view searches them. transcript appends a video's timestamped captions (off by default to save tokens). tier2 controls per-call browser rendering (auto|force|off). lang sets explicit Accept-Language / locale emulation. deadline_ms bounds the call.\n\nResponse: a leading [meta] JSON line, then the evidence. [meta] holds url (cite it), ok, content_ok, read_status (content, partial, thin, probe, focus, section, outline), content_complete, next_offset, next_page, the view's state (must_contain verdict and counts, focus passages kept of total, section id or not_found), changed, and on failure code, errorKind and next_action. Login walls, paywalls, bot walls and missing pages fail fast and name what stopped them. Transport and timing diagnostics live in _meta.",
+        mcp_description: "Read a page, PDF or feed as markdown, or only the part needed. Starts with [meta] JSON, then evidence; cite [meta].url. ok:false, content_ok:false or thin:true is unresolved: follow next_action.\nCheapest view first:\n1. must_contain: per-term found ×count, sections, excerpts (unverified = unread part).\n2. focus: matching passages under §sN path; miss returns outline.\n3. Long page: toc (sN ids), then section=\"sN\".\n4. No view: page; use next_offset with offset. next_page + next_page_kind.\nWalls fail fast. Structured sources (GitHub, Reddit, SO, Wiki, registries) auto-used.",
         params: FETCH_PARAMS,
         examples: &[
             "donsetch fetch https://example.com/article",
@@ -636,6 +680,7 @@ pub static TOOLS: &[ToolSpec] = &[
             "donsetch fetch https://docs.example.com/guide --focus \"retry backoff limits\"",
             "donsetch fetch https://docs.example.com/guide --toc",
             "donsetch fetch https://docs.example.com/guide --section s4",
+            "donsetch fetch https://example.com/photo.png --out photo.png",
             "donsetch fetch https://a.example/x https://b.example/y --max-chars 20000",
         ],
     },
@@ -649,6 +694,7 @@ pub static TOOLS: &[ToolSpec] = &[
         examples: &[
             "donsetch search rust async trait objects",
             "donsetch search \"exact phrase\" --intent code",
+            "donsetch search \"armored core nine-ball\" --intent image --sheet --out refs.png",
             "donsetch search site:github.com tokio --max-results 10",
             "donsetch search \"rust async trait patterns\" --query-variant \"async fn in trait rust\"",
         ],
@@ -657,7 +703,7 @@ pub static TOOLS: &[ToolSpec] = &[
         name: "web_crawl",
         cli_cmd: "crawl",
         summary: "Crawl a site into a digest (site model, plan, run, get, resumable)",
-        description: "Crawl a known site from a seed into an agent digest: a site model, the pages to fetch first, one durable executor, and stable pN handles for the full pages. Single page → web_fetch; finding sites → web_search.\n\nModes: full (default) = plan then execute; returns the digest (brief, cards, pN handles) and job. map = the site model (sections, families, URL counts, freshness, inventory requests) with no page fetches. plan = the pages to fetch first, with a reason, section, cost and reserve list, with no page fetches. run = the same plan through the executor with a durable, resumable job. diff = only changed/new pages from the dossier, with removed URLs reported (refresh=true revalidates a warm dossier now). get = read a pN handle from a job with no network; sections and offsets project the stored page. sites/forget = list or remove host dossiers. dataset=true emits schema v3 JSON Lines, one object per page.\n\nBudgets: focus ranks the inventory and plan lexically; max_pages / max_total_chars / deadline_s bound the run. Run jobs live under cache/crawl/jobs and resume by job id. since_last on a run is delta mode. Send _meta.progressToken for live per-page progress. A classified wall stops the host in one request and carries class/vendor/status.\n\nResponse: leading [meta] JSON and one digest. Map returns the model and URL list; plan returns the plan/reserves; full/run return page cards and a job; diff returns moved pages plus the delta; get returns one stored page. Diagnostics live in _meta. A budget, deadline, wall or throttle stop is incomplete; a covered plan with complete pages is complete.\n\nAfter the digest: crawl get pN for the full page, or crawl diff on the same seed to see what moved. No browser, LLM, embeddings or second fetch stack is in the crawl path.",
+        description: "Crawl a known site from a seed into an agent digest: a site model, the pages to fetch first, one durable executor, and stable pN handles for the full pages. Single page → web_fetch; finding sites → web_search.\n\nModes: full (default) = plan then execute; returns the digest (brief, cards, pN handles) and job. map = the site model (sections, families, URL counts, freshness, inventory requests) with no page fetches. plan = the pages to fetch first, with a reason, section, cost and reserve list, with no page fetches. run = the same plan through the executor with a durable, resumable job. diff = only changed/new pages from the dossier, with removed URLs reported (refresh=true revalidates a warm dossier now). get = read a pN handle from a job with no network; sections and offsets project the stored page. sites/forget = list or remove host dossiers. dataset=true emits schema v3 JSON Lines, one object per page.\n\nBudgets: focus ranks the inventory and plan lexically; max_pages / max_total_chars / deadline_s bound the run. Run jobs live under cache/crawl/jobs and resume by job id. since_last on a run is delta mode. Send _meta.progressToken for live per-page progress. A classified wall stops the host in one request and carries class/vendor/status.\n\nResponse: leading [meta] JSON and one digest. Map returns the model and URL list; plan returns the plan/reserves; full/run return page cards and a job; diff returns moved pages plus the delta; get returns one stored page. Diagnostics live in _meta. A budget, deadline, wall or throttle stop is incomplete; a covered plan with complete pages is complete.\n\nAfter the digest: crawl get pN for the full page, or crawl diff on the same seed to see what moved. No LLM, embeddings or second fetch stack is in the crawl path (tier-2 browser fallback is capped at one escalation per host).",
         mcp_description: "Crawl a known site into a token-bounded digest. Text starts with [meta] JSON: model/plan/job/completion. full (default) returns page cards and pN handles; map/plan are network-light; diff fetches only moved pages; get reads a stored page with no network; sites/forget manage dossiers. Cite page URLs. dataset=true returns schema v3 JSONL.",
         params: CRAWL_PARAMS,
         examples: &[
@@ -776,6 +822,9 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
             ParamKind::BoolOr(variants) => {
                 value.is_boolean() || value.as_str().is_some_and(|s| variants.contains(&s))
             }
+            ParamKind::BoolOrStr => {
+                value.is_boolean() || value.as_str().is_some_and(|s| !s.trim().is_empty())
+            }
             ParamKind::Enum(_) => unreachable!("enums checked above"),
         };
         if !valid {
@@ -821,6 +870,18 @@ pub fn mcp_schema(tool: &ToolSpec) -> Value {
                     json!([
                         { "type": "boolean" },
                         { "type": "string", "enum": variants }
+                    ]),
+                );
+                schema.insert("description".into(), json!(p.mcp_help.unwrap_or(p.help)));
+                props.insert(p.name.into(), Value::Object(schema));
+                continue;
+            }
+            ParamKind::BoolOrStr => {
+                schema.insert(
+                    "anyOf".into(),
+                    json!([
+                        { "type": "boolean" },
+                        { "type": "string" }
                     ]),
                 );
                 schema.insert("description".into(), json!(p.mcp_help.unwrap_or(p.help)));
@@ -892,7 +953,9 @@ publisher feeds, merged by agreement between independent sources. \
 Results include reusable URLs: pass one to donsetch fetch <url>. \
 Session-local search handles are used only by the persistent MCP server. \
 Use --max-results to cap the list and --intent to pick a vertical \
-(web|news|code|paper|entity); the default auto-detects. \
+(web|news|code|paper|entity|image); the default auto-detects. \
+With --intent image, add --sheet (or --out <path.png>) to return a \
+contact sheet PNG of the top hits. \
 --json gives the full result envelope (titles, snippets, scores, \
 engine health)."
         }
@@ -993,6 +1056,11 @@ fn cli_arg(p: &ParamSpec) -> Arg {
                     .value_parser(clap::builder::PossibleValuesParser::new(
                         variants.iter().copied(),
                     )),
+                ParamKind::BoolOrStr => arg
+                    .value_name("LANG")
+                    .num_args(0..=1)
+                    .require_equals(true)
+                    .default_missing_value("true"),
             }
         }
     }
@@ -1074,6 +1142,16 @@ pub fn matches_to_json(tool: &ToolSpec, m: &clap::ArgMatches) -> Value {
                         map.insert(p.name.into(), value);
                     }
                 }
+                ParamKind::BoolOrStr => {
+                    if let Some(v) = m.get_one::<String>(p.name) {
+                        let value = match v.to_ascii_lowercase().as_str() {
+                            "true" => json!(true),
+                            "false" => json!(false),
+                            _ => json!(v),
+                        };
+                        map.insert(p.name.into(), value);
+                    }
+                }
             },
         }
     }
@@ -1088,7 +1166,7 @@ mod tests {
         let schema = mcp_schema(tool);
         let props = &schema["inputSchema"]["properties"];
         for (name, replacement) in [
-            ("actions", "local engine"),
+            ("actions", "renders and reads only"),
             ("shot", "web_screenshot"),
             ("budget_tokens", "max_chars"),
             ("mode", "max_chars"),
@@ -1132,13 +1210,16 @@ mod tests {
                 "deadline_ms",
                 "focus",
                 "image_text",
+                "lang",
                 "links",
                 "max_chars",
                 "must_contain",
                 "offset",
                 "section",
                 "since_last",
+                "tier2",
                 "toc",
+                "transcript",
                 "url",
             ]
         );
@@ -1455,9 +1536,9 @@ mod tests {
         assert!(err.contains("unknown parameter"), "{err}");
     }
 
-    // The tier argument was removed with the browser tier (v5): every
-    // fetch runs the one local engine. A learned `tier` gets the
-    // removal spelled out, like `archive`.
+    // The tier argument was removed (v5) and stays removed: escalation is now
+    // automatic, so a learned `tier` gets told what replaced it instead of a
+    // bare unknown-parameter error.
     #[test]
     fn removed_tier_argument_gets_a_removal_note() {
         let err = check_args(
@@ -1466,7 +1547,8 @@ mod tests {
         )
         .expect_err("tier must not be accepted");
         assert!(err.contains("tier was removed"), "{err}");
-        assert!(err.contains("local engine"), "{err}");
+        assert!(err.contains("automatic"), "{err}");
+        assert!(err.contains("donsetch browser off"), "{err}");
     }
 
     #[test]
@@ -1542,5 +1624,79 @@ mod tests {
         )
         .expect_err("ignore_rules must not be an MCP argument");
         assert!(err.contains("unknown parameter"), "{err}");
+    }
+
+    #[test]
+    fn image_search_intent_and_contact_sheet_flag_parse_cleanly() {
+        let tool = search_tool();
+        assert_eq!(
+            check_args(
+                tool,
+                &json!({ "query": "armored core", "intent": "image", "contact_sheet": true })
+            ),
+            Ok(())
+        );
+        let matches = cli_command(tool)
+            .try_get_matches_from(["search", "armored core", "--intent", "image", "--sheet"])
+            .expect("valid image search CLI");
+        let args = matches_to_json(tool, &matches);
+        assert_eq!(args["query"], "armored core");
+        assert_eq!(args["intent"], "image");
+        assert_eq!(args["contact_sheet"], true);
+
+        let plain = cli_command(tool)
+            .try_get_matches_from(["search", "armored core", "--intent", "image"])
+            .expect("image search without sheet");
+        assert!(matches_to_json(tool, &plain).get("contact_sheet").is_none());
+    }
+
+    #[test]
+    fn transcript_takes_bool_or_lang_on_wire_and_cli() {
+        let tool = fetch_tool();
+        for ok in [json!(true), json!(false), json!("en"), json!("pt-BR")] {
+            check_args(
+                tool,
+                &json!({ "url": "https://youtu.be/dQw4w9WgXcQ", "transcript": ok }),
+            )
+            .unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in [json!(""), json!("   "), json!(1), json!(["en"])] {
+            assert!(
+                check_args(
+                    tool,
+                    &json!({ "url": "https://youtu.be/dQw4w9WgXcQ", "transcript": bad })
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+        let parse = |argv: &[&str]| {
+            matches_to_json(tool, &cli_command(tool).try_get_matches_from(argv).unwrap())
+        };
+        assert_eq!(
+            parse(&["fetch", "https://youtu.be/dQw4w9WgXcQ", "--transcript"])["transcript"],
+            true
+        );
+        // Bare flag before URL must not swallow the URL.
+        let before = parse(&["fetch", "--transcript", "https://youtu.be/dQw4w9WgXcQ"]);
+        assert_eq!(before["transcript"], true);
+        assert_eq!(before["url"], "https://youtu.be/dQw4w9WgXcQ");
+        assert_eq!(
+            parse(&["fetch", "https://youtu.be/dQw4w9WgXcQ", "--transcript=es"])["transcript"],
+            "es"
+        );
+        assert_eq!(
+            parse(&[
+                "fetch",
+                "https://youtu.be/dQw4w9WgXcQ",
+                "--transcript=false"
+            ])["transcript"],
+            false
+        );
+        assert!(
+            parse(&["fetch", "https://youtu.be/dQw4w9WgXcQ"])
+                .get("transcript")
+                .is_none()
+        );
     }
 }

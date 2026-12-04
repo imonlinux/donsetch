@@ -199,11 +199,28 @@ fn is_hydration_comment(text: &str) -> bool {
         || text.starts_with("ng-container")
 }
 
+/// Maximum DOM depth serialized by `parse_tree`. Guards against stack overflow
+/// on pathologically nested adversarial HTML (512 is well past any real page).
+const PARSE_TREE_MAX_DEPTH: usize = 512;
+
 /// One parsed node, in the host's tree format: an element is
 /// `[tag, {attributes}, ...children]`, a text node is a JSON string, and in
 /// template mode (or framework hydration anchors) a comment node is `["#comment", {}, text]`.
-fn write_node(out: &mut String, node: ego_tree::NodeRef<'_, scraper::Node>, keep_comments: bool) {
+/// Returns `false` once `out` exceeds [`PARSE_TREE_CAP`].
+fn write_node(
+    out: &mut String,
+    node: ego_tree::NodeRef<'_, scraper::Node>,
+    keep_comments: bool,
+    depth: usize,
+) -> bool {
     use scraper::Node;
+    if out.len() > PARSE_TREE_CAP {
+        return false;
+    }
+    if depth >= PARSE_TREE_MAX_DEPTH {
+        out.push_str("[\"span\",{}]");
+        return true;
+    }
     match node.value() {
         Node::Element(element) => {
             out.push('[');
@@ -223,6 +240,9 @@ fn write_node(out: &mut String, node: ego_tree::NodeRef<'_, scraper::Node>, keep
                 }
                 out.push(':');
                 write_json_string(out, value);
+                if out.len() > PARSE_TREE_CAP {
+                    return false;
+                }
             }
             out.push('}');
             let in_template = keep_comments || element.name().eq_ignore_ascii_case("template");
@@ -238,7 +258,9 @@ fn write_node(out: &mut String, node: ego_tree::NodeRef<'_, scraper::Node>, keep
                             continue;
                         }
                         out.push(',');
-                        write_node(out, frag_child, in_template);
+                        if !write_node(out, frag_child, in_template, depth + 1) {
+                            return false;
+                        }
                     }
                     continue;
                 }
@@ -251,7 +273,9 @@ fn write_node(out: &mut String, node: ego_tree::NodeRef<'_, scraper::Node>, keep
                     continue;
                 }
                 out.push(',');
-                write_node(out, child, in_template);
+                if !write_node(out, child, in_template, depth + 1) {
+                    return false;
+                }
             }
             out.push(']');
         }
@@ -263,20 +287,24 @@ fn write_node(out: &mut String, node: ego_tree::NodeRef<'_, scraper::Node>, keep
         }
         _ => {}
     }
+    out.len() <= PARSE_TREE_CAP
 }
 
 fn find_element<'a>(
-    node: ego_tree::NodeRef<'a, scraper::Node>,
+    root: ego_tree::NodeRef<'a, scraper::Node>,
     name: &str,
 ) -> Option<ego_tree::NodeRef<'a, scraper::Node>> {
-    if let scraper::Node::Element(element) = node.value() {
-        if element.name() == name {
-            return Some(node);
+    // Iterative DFS so deeply nested documents cannot overflow the stack.
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let scraper::Node::Element(element) = node.value() {
+            if element.name() == name {
+                return Some(node);
+            }
         }
-    }
-    for child in node.children() {
-        if let Some(hit) = find_element(child, name) {
-            return Some(hit);
+        let children: Vec<_> = node.children().collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
         }
     }
     None
@@ -291,7 +319,7 @@ const PARSE_TREE_CAP: usize = 24 * 1024 * 1024;
 /// into the host's tree format.
 fn parse_tree(html: &str, mode: &str) -> String {
     use scraper::{Html, Node};
-    let mut out = String::with_capacity(html.len() + html.len() / 2);
+    let mut out = String::with_capacity((html.len() + html.len() / 2).min(PARSE_TREE_CAP));
     if mode == "template" {
         let fragment = Html::parse_fragment(html);
         let root = fragment.root_element();
@@ -306,7 +334,9 @@ fn parse_tree(html: &str, mode: &str) -> String {
                     out.push(',');
                 }
                 first = false;
-                write_node(&mut out, child, true);
+                if !write_node(&mut out, child, true, 0) {
+                    return "{\"error\":\"parsed tree exceeds the lane cap\"}".to_string();
+                }
             }
         }
         out.push(']');
@@ -328,13 +358,19 @@ fn parse_tree(html: &str, mode: &str) -> String {
                     out.push(',');
                 }
                 first = false;
-                write_node(&mut out, child, false);
+                if !write_node(&mut out, child, false, 0) {
+                    return "{\"error\":\"parsed tree exceeds the lane cap\"}".to_string();
+                }
             }
         }
         out.push(']');
     } else {
         match find_element(root, "html") {
-            Some(html_node) => write_node(&mut out, html_node, false),
+            Some(html_node) => {
+                if !write_node(&mut out, html_node, false, 0) {
+                    return "{\"error\":\"parsed tree exceeds the lane cap\"}".to_string();
+                }
+            }
             None => {
                 out.push_str("[[\"html\",{},");
                 out.push_str("[\"head\",{},");
@@ -342,7 +378,9 @@ fn parse_tree(html: &str, mode: &str) -> String {
                 for child in root.children() {
                     if matches!(child.value(), Node::Element(_) | Node::Text(_)) {
                         out.push(',');
-                        write_node(&mut out, child, false);
+                        if !write_node(&mut out, child, false, 0) {
+                            return "{\"error\":\"parsed tree exceeds the lane cap\"}".to_string();
+                        }
                     }
                 }
                 out.push_str("]]]");
@@ -1160,12 +1198,10 @@ impl ModuleLoader for ContentModuleLoader {
         match self.resolve_specifier(specifier, referrer) {
             Ok(resolved) => Ok(resolved),
             Err(err) => {
+                let end = specifier.floor_char_boundary(specifier.len().min(80));
                 Self::push_log(
                     &self.logs,
-                    format!(
-                        "module specifier {}: {err}",
-                        &specifier[..specifier.len().min(80)]
-                    ),
+                    format!("module specifier {}: {err}", &specifier[..end]),
                 );
                 Err(ModuleLoaderError::type_error(err))
             }
@@ -1475,7 +1511,7 @@ impl PrefetchBoard {
 /// while V8 initializes.
 #[allow(clippy::too_many_arguments)]
 fn start_prefetch(
-    html: &str,
+    document: &scraper::Html,
     base_url: &str,
     page_url: &str,
     identity: &'static Identity,
@@ -1503,7 +1539,6 @@ fn start_prefetch(
         .as_ref()
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|| base.origin().ascii_serialization());
-    let document = scraper::Html::parse_document(html);
     let mut targets: Vec<(String, &'static str, &'static str)> = Vec::new();
     let mut seen = HashSet::new();
     for node in document.tree.root().descendants() {
@@ -1564,123 +1599,146 @@ fn start_prefetch(
     for (url, _, _) in &targets {
         board.register(url);
     }
-    let page_host = Arc::new(page_host);
-    let origin = Arc::new(origin);
-    let page_url = Arc::new(page_url.to_string());
-    let cookie_header = Arc::new(cookie_header);
-    let proxy = Arc::new(proxy);
-    let targets = Arc::new(targets);
-    let total = Arc::new(AtomicUsize::new(0));
-    let workers = PREFETCH_WORKERS.min(targets.len());
-    for worker in 0..workers {
-        let board = Arc::clone(&board);
-        let guard = Arc::clone(&guard);
-        let targets = Arc::clone(&targets);
-        let page_host = Arc::clone(&page_host);
-        let origin = Arc::clone(&origin);
-        let page_url = Arc::clone(&page_url);
-        let cookie_header = Arc::clone(&cookie_header);
-        let proxy = Arc::clone(&proxy);
-        let total = Arc::clone(&total);
-        std::thread::spawn(move || {
-            let wire = match Wire::guarded(identity, &guard, proxy.as_deref()) {
-                Ok(wire) => wire,
-                Err(_) => {
-                    for index in (worker..targets.len()).step_by(workers) {
-                        board.finish_one(&targets[index].0, None);
-                    }
-                    return;
-                }
-            };
-            for index in (worker..targets.len()).step_by(workers) {
-                let (url, dest, fetch_mode) = &targets[index];
-                if board.is_closed() || !guard.take_op() {
-                    break;
-                }
-                if guard.check_url(url).is_err() {
-                    board.finish_one(url, None);
-                    continue;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining < Duration::from_millis(150) {
-                    break;
-                }
-                let cap = guard.body_allowance();
-                if cap == 0 {
-                    break;
-                }
-                let timeout = PREFETCH_TIMEOUT.min(op_timeout).min(remaining);
-                let same_origin = url::Url::parse(url)
-                    .ok()
-                    .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
-                    .as_deref()
-                    == Some(page_host.as_str());
-                let cookie = if same_origin {
-                    cookie_header.as_deref()
-                } else {
-                    None
-                };
-                let site = if same_origin {
-                    "same-origin"
-                } else {
-                    "cross-site"
-                };
-                let referer = if same_origin {
-                    page_url.as_str().to_string()
-                } else {
-                    format!("{}/", origin.as_str())
-                };
-                let mut extra: Vec<(&str, &str)> = vec![
-                    ("sec-fetch-site", site),
-                    ("sec-fetch-mode", fetch_mode),
-                    ("sec-fetch-dest", dest),
-                    ("referer", &referer),
-                    ("accept", "*/*"),
-                ];
-                if !same_origin && *fetch_mode == "cors" {
-                    extra.push(("origin", origin.as_str()));
-                }
-                let call = Call {
-                    method: "GET",
-                    url,
-                    cookie,
-                    timeout,
-                    extra: &extra,
-                    body: None,
-                    cap: Some(cap),
-                    kind: Kind::Subresource,
-                };
-                match wire.call(identity, call) {
-                    Ok(response) => {
-                        let size = response.raw.as_ref().map_or(response.body.len(), Vec::len);
-                        guard.record_bytes(size);
-                        if size > PREFETCH_BODY_MAX {
-                            board.finish_one(url, None);
-                            continue;
-                        }
-                        if total.fetch_add(size, Ordering::Relaxed) + size > PREFETCH_TOTAL_MAX {
-                            board.finish_one(url, None);
-                            continue;
-                        }
-                        let mut entry = serde_json::json!({
-                            "status": response.status,
-                            "url": response.url,
-                            "headers": response.headers,
-                            "body": response.body,
-                        });
-                        if let Some(raw) = &response.raw {
-                            entry["body_b64"] = serde_json::Value::String(crate::http::base64(raw));
-                        }
-                        board.finish_one(url, Some(entry));
-                    }
-                    Err(_error) => board.finish_one(url, None),
-                }
+    let board_bg = Arc::clone(&board);
+    let page_url = page_url.to_string();
+    // Run all prefetch transfers concurrently over a dedicated pooled HTTP/2
+    // `Wire` on a single lightweight runtime instead of spawning 6 separate OS
+    // threads + 6 cold BoringSSL pools. Keeping a dedicated `Wire` here avoids
+    // tying `run_within`'s pooled HTTP/2 dispatch tasks to this temporary
+    // runtime (which drops as soon as prefetch completes).
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            for (url, _, _) in &targets {
+                board_bg.finish_one(url, None);
             }
-            for index in (worker..targets.len()).step_by(workers) {
-                board.finish_one(&targets[index].0, None);
+            return;
+        };
+        let Ok(wire) = Wire::guarded(identity, &guard, proxy.as_deref()) else {
+            for (url, _, _) in &targets {
+                board_bg.finish_one(url, None);
+            }
+            return;
+        };
+        let wire_handle = wire.handle();
+        let page_host = Arc::new(page_host);
+        let origin = Arc::new(origin);
+        let page_url = Arc::new(page_url);
+        let cookie_header = Arc::new(cookie_header);
+        let total = Arc::new(AtomicUsize::new(0));
+        let sem = Arc::new(tokio::sync::Semaphore::new(PREFETCH_WORKERS));
+        rt.block_on(async move {
+            let mut handles = Vec::with_capacity(targets.len());
+            for (url, dest, fetch_mode) in targets {
+                let board = Arc::clone(&board_bg);
+                let guard = Arc::clone(&guard);
+                let wire = wire_handle.clone();
+                let page_host = Arc::clone(&page_host);
+                let origin = Arc::clone(&origin);
+                let page_url = Arc::clone(&page_url);
+                let cookie_header = Arc::clone(&cookie_header);
+                let total = Arc::clone(&total);
+                let sem = Arc::clone(&sem);
+                handles.push(tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        board.finish_one(&url, None);
+                        return;
+                    };
+                    if board.is_closed() || !guard.take_op() {
+                        board.finish_one(&url, None);
+                        return;
+                    }
+                    if guard.check_url(&url).is_err() {
+                        board.finish_one(&url, None);
+                        return;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining < Duration::from_millis(150) {
+                        board.finish_one(&url, None);
+                        return;
+                    }
+                    let cap = guard.body_allowance();
+                    if cap == 0 {
+                        board.finish_one(&url, None);
+                        return;
+                    }
+                    let timeout = PREFETCH_TIMEOUT.min(op_timeout).min(remaining);
+                    let same_origin = url::Url::parse(&url)
+                        .ok()
+                        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+                        .as_deref()
+                        == Some(page_host.as_str());
+                    let cookie = if same_origin {
+                        cookie_header.as_deref().map(str::to_string)
+                    } else {
+                        None
+                    };
+                    let site = if same_origin {
+                        "same-origin"
+                    } else {
+                        "cross-site"
+                    };
+                    let referer = if same_origin {
+                        page_url.as_str().to_string()
+                    } else {
+                        format!("{}/", origin.as_str())
+                    };
+                    let mut extra: Vec<(String, String)> = vec![
+                        ("sec-fetch-site".into(), site.into()),
+                        ("sec-fetch-mode".into(), fetch_mode.into()),
+                        ("sec-fetch-dest".into(), dest.into()),
+                        ("referer".into(), referer),
+                        ("accept".into(), "*/*".into()),
+                    ];
+                    if !same_origin && fetch_mode == "cors" {
+                        extra.push(("origin".into(), origin.as_str().to_string()));
+                    }
+                    let call = OwnedCall {
+                        method: "GET".into(),
+                        url: url.clone(),
+                        cookie,
+                        timeout,
+                        extra,
+                        body: None,
+                        cap: Some(cap),
+                        kind: Kind::Subresource,
+                    };
+                    match wire.call_async(identity, call).await {
+                        Ok(response) => {
+                            let size = response.raw.as_ref().map_or(response.body.len(), Vec::len);
+                            guard.record_bytes(size);
+                            if size > PREFETCH_BODY_MAX {
+                                board.finish_one(&url, None);
+                                return;
+                            }
+                            if total.fetch_add(size, Ordering::Relaxed) + size > PREFETCH_TOTAL_MAX
+                            {
+                                board.finish_one(&url, None);
+                                return;
+                            }
+                            let mut entry = serde_json::json!({
+                                "status": response.status,
+                                "url": response.url,
+                                "headers": response.headers,
+                                "body": response.body,
+                            });
+                            if let Some(raw) = &response.raw {
+                                entry["body_b64"] =
+                                    serde_json::Value::String(crate::http::base64(raw));
+                            }
+                            board.finish_one(&url, Some(entry));
+                        }
+                        Err(_error) => board.finish_one(&url, None),
+                    }
+                }));
+            }
+            for handle in handles {
+                let _ = handle.await;
             }
         });
-    }
+    });
     Some(board)
 }
 
@@ -1829,31 +1887,49 @@ fn run_within(
     let wire = Wire::guarded(identity, &guard, proxy).map_err(MintError::Runtime)?;
     let wire_handle = wire.handle();
 
-    let (base_url, is_shell) = if mode == Mode::Content {
-        let base = crate::hydrate::extract_base_href(html, url);
-        let shell = crate::hydrate::assess_html_shell(html, url).is_unhydrated_shell;
-        (base, shell)
+    let content_doc = if mode == Mode::Content {
+        Some(scraper::Html::parse_document(html))
     } else {
-        (url.to_string(), false)
+        None
+    };
+    let (base_url, is_shell) = match &content_doc {
+        Some(doc) => {
+            let base = crate::hydrate::extract_base_href_doc(doc, url);
+            let shell = html.len() <= 2 * 1024 * 1024
+                && crate::hydrate::assess_html_shell_doc(doc, url).is_unhydrated_shell;
+            (base, shell)
+        }
+        None => (url.to_string(), false),
     };
 
     let should_run_content =
         mode == Mode::Content && (is_shell || document_text_len(html) < text_target);
     let prefetch = if should_run_content {
-        start_prefetch(
-            html,
-            &base_url,
-            url,
-            identity,
-            Arc::clone(&guard),
-            proxy.map(str::to_string),
-            limits.op_timeout,
-            cookie_header.map(str::to_string),
-            deadline,
-        )
+        content_doc.as_ref().and_then(|doc| {
+            start_prefetch(
+                doc,
+                &base_url,
+                url,
+                identity,
+                Arc::clone(&guard),
+                proxy.map(str::to_string),
+                limits.op_timeout,
+                cookie_header.map(str::to_string),
+                deadline,
+            )
+        })
     } else {
         None
     };
+    struct ClosePrefetchOnDrop<'a>(Option<&'a Arc<PrefetchBoard>>);
+    impl Drop for ClosePrefetchOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Some(board) = self.0 {
+                board.close();
+            }
+        }
+    }
+    let _prefetch_close_guard = ClosePrefetchOnDrop(prefetch.as_ref());
 
     let debug = std::env::var("V5_ENGINE_LOG").is_ok();
     let page = match mode {
@@ -1892,25 +1968,26 @@ fn run_within(
     let inline_modules = Arc::new(Mutex::new(HashMap::new()));
     let active_loads = Arc::new(AtomicUsize::new(0));
     let loader_logs = Arc::new(Mutex::new(Vec::new()));
-    let module_loader: Option<Rc<dyn ModuleLoader>> = if mode == Mode::Content {
-        let import_map = crate::hydrate::extract_import_map(html, &base_url);
-        Some(Rc::new(ContentModuleLoader::new(
-            base_url,
-            url.to_string(),
-            import_map,
-            Arc::clone(&inline_modules),
-            Arc::clone(&active_loads),
-            prefetch.clone(),
-            wire_handle.clone(),
-            identity,
-            Arc::clone(&guard),
-            cookie_header.map(str::to_string),
-            deadline,
-            limits.op_timeout,
-            Arc::clone(&loader_logs),
-        )))
-    } else {
-        None
+    let module_loader: Option<Rc<dyn ModuleLoader>> = match &content_doc {
+        Some(doc) => {
+            let import_map = crate::hydrate::extract_import_map_doc(doc, &base_url);
+            Some(Rc::new(ContentModuleLoader::new(
+                base_url,
+                url.to_string(),
+                import_map,
+                Arc::clone(&inline_modules),
+                Arc::clone(&active_loads),
+                prefetch.clone(),
+                wire_handle.clone(),
+                identity,
+                Arc::clone(&guard),
+                cookie_header.map(str::to_string),
+                deadline,
+                limits.op_timeout,
+                Arc::clone(&loader_logs),
+            )))
+        }
+        None => None,
     };
 
     let tokio_runtime = tokio::runtime::Builder::new_current_thread()
@@ -2133,10 +2210,17 @@ fn mint_from(value: serde_json::Value, cost: Cost) -> Result<Mint, MintError> {
     mint.surfaces = string_list(&value["surfaces"]);
     mint.logs = string_list(&value["logs"]);
     if std::env::var("V5_ENGINE_LOG").is_ok() {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
         for line in &mint.logs {
-            eprintln!("[engine] {}", line.replace('\n', "\\n").replace('\r', ""));
+            let _ = writeln!(
+                stderr,
+                "[engine] {}",
+                line.replace('\n', "\\n").replace('\r', "")
+            );
         }
-        eprintln!(
+        let _ = writeln!(
+            stderr,
             "[engine] cost: heap {} KB used / {} KB committed, buffers peak {} KB, {} ops, {} KB read",
             mint.cost.heap_used / 1024,
             mint.cost.heap_total / 1024,
@@ -2196,10 +2280,17 @@ fn content_from(
         });
     }
     if std::env::var("V5_ENGINE_LOG").is_ok() {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
         for line in &content.logs {
-            eprintln!("[engine] {}", line.replace('\n', "\\n").replace('\r', ""));
+            let _ = writeln!(
+                stderr,
+                "[engine] {}",
+                line.replace('\n', "\\n").replace('\r', "")
+            );
         }
-        eprintln!(
+        let _ = writeln!(
+            stderr,
             "[engine] content: stop={} {} text chars, {} requests, cost: heap {} KB used, {} ops, {} KB read",
             content.stop,
             content.text_chars,
@@ -2225,6 +2316,25 @@ pub fn is_cloudflare_page(html: &str) -> bool {
 
 pub fn is_reddit_page(html: &str) -> bool {
     html.contains("jsc_token")
+}
+
+/// Akamai Bot Manager's behavioral challenge: a small page whose whole content is
+/// the sensor program (`sec-if-cpt` / `cp_challenge`), served instead of the page
+/// to a browser class Akamai doubts. Running it mints `_abck` (measured: 1.5 s,
+/// Sephora's search page, 2026-11-27).
+pub fn is_akamai_page(html: &str) -> bool {
+    html.contains("sec-if-cpt")
+        || html.contains("/_sec/cp_challenge/")
+        || (html.contains("_abck") && html.contains("bm-verify"))
+}
+
+/// DataDome's interstitial: the page is `var dd = {…}` plus the tag that spends
+/// it. Its slider captcha is a different page (and a human step): only the
+/// interstitial is a program to run.
+pub fn is_datadome_page(html: &str) -> bool {
+    let interstitial = html.contains("captcha-delivery.com/i.js")
+        || (html.contains("var dd=") && html.contains("captcha-delivery.com"));
+    interstitial && !html.contains("px-captcha")
 }
 
 #[cfg(test)]

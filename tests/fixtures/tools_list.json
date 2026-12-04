@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "web_fetch",
-      "description": "Read a page, PDF or feed as markdown, or only the part that answers the question. Text starts with [meta] JSON, then evidence; cite [meta].url. ok:false, content_ok:false or thin:true is unresolved: follow next_action.\nCheapest view first:\n1. Is X there? must_contain: per-term found ×count with sections and excerpts, or not found. unverified = part of the page was unread, so absence proves nothing.\n2. Where is X? focus: matching passages only, best first, under their section path; a miss returns the outline.\n3. Long page: toc (sN ids, sizes), then section=\"sN\".\n4. No view: the page. A cut-off response has next_offset: repeat the call with offset. next_page names a paginated article's next part.\nWalls (login, paywall, bot) fail fast and say which. Sites with a structured source (GitHub, Reddit, Stack Overflow, Wikipedia, registries) come back from it.",
+      "description": "Read a page, PDF or feed as markdown, or only the part needed. Starts with [meta] JSON, then evidence; cite [meta].url. ok:false, content_ok:false or thin:true is unresolved: follow next_action.\nCheapest view first:\n1. must_contain: per-term found ×count, sections, excerpts (unverified = unread part).\n2. focus: matching passages under §sN path; miss returns outline.\n3. Long page: toc (sN ids), then section=\"sN\".\n4. No view: page; use next_offset with offset. next_page + next_page_kind.\nWalls fail fast. Structured sources (GitHub, Reddit, SO, Wiki, registries) auto-used.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -34,11 +34,11 @@
                 "maxItems": 8
               }
             ],
-            "description": "Presence check instead of reading: a phrase (case, spacing, quote/dash style and markdown emphasis ignored), a /regex/ (flags imsx), or a list of up to 8. Returns per term: found ×count, sections (sN) and excerpts; or not found, with a near-miss hint. Verdict match|partial|no_match|unverified (part of the page unread: absence proves nothing). Searches the whole page, or only section. Not with focus, toc, offset or since_last."
+            "description": "Presence check: phrase (case/spacing/emphasis ignored), /regex/ (imsx), or up to 8. Returns found ×count, sections (sN), excerpts, or near-miss hint. Verdict match|partial|no_match|unverified. Whole page or section; not with focus/toc/offset/since_last."
           },
           "focus": {
             "type": "string",
-            "description": "Question or keywords: returns only matching passages, best first, under their §sN section path, and names query words absent from the page. A miss returns the outline, never the whole page. With section, ranks inside that part."
+            "description": "Question or keywords: matching passages only, best first, under §sN path, naming absent query words. Miss returns outline. With section, ranks inside that part."
           },
           "toc": {
             "type": "boolean",
@@ -69,7 +69,7 @@
                 ]
               }
             ],
-            "description": "Keep links. true or \"urls\": [text](real URL), to cite, check or follow a link. \"handles\": [text](L-handle), about half the tokens; a handle passed as url follows it. Off: link text only (~30% fewer tokens)."
+            "description": "Keep links. true/\"urls\": [text](URL). \"handles\": [text](L-handle) (~50% tokens, usable as url). Off: text only (~30% fewer tokens)."
           },
           "since_last": {
             "type": "boolean",
@@ -78,6 +78,30 @@
           "image_text": {
             "type": "boolean",
             "description": "OCR the first 4 content images into an 'image text' section that every view searches. Slower; only when the evidence is in an image."
+          },
+          "transcript": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "YouTube videos: append timestamped transcript (true for default/English, or lang code like \"es\"). Off by default to save tokens; views search it."
+          },
+          "tier2": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "force",
+              "off"
+            ],
+            "description": "Browser render: auto (wall/shell), force, or off (local only)."
+          },
+          "lang": {
+            "type": "string",
+            "description": "Explicit BCP-47 locale (e.g. \"en-US\", \"de-DE\")."
           },
           "deadline_ms": {
             "type": "integer",
@@ -132,9 +156,14 @@
               "code",
               "paper",
               "news",
-              "entity"
+              "entity",
+              "image"
             ],
-            "description": "auto (default) detects from the query. Keyless mode adds first-party sources: code: + GitHub, HN, StackExchange, MDN, crates.io/npm/PyPI for a package name; paper: + OpenAlex, arXiv, Europe PMC (biomedical); news or a recent window ('this week'): + news wire, publisher feeds, HN; entity: + Wikipedia; web: general only. With a configured provider, intent selects that provider's filters instead (one provider; the keyless verticals do not join)."
+            "description": "auto (default) detects from the query. Keyless mode adds first-party sources: code: + GitHub, HN, StackExchange, MDN, crates.io/npm/PyPI for a package name; paper: + OpenAlex, arXiv, Europe PMC (biomedical); news or a recent window ('this week'): + news wire, publisher feeds, HN; entity: + Wikipedia; image: explicit-only Bing Images + DuckDuckGo Images + Wikimedia Commons returning ranked image URLs (pair with contact_sheet:true for an inline PNG grid); web: general only. With a configured provider, intent selects that provider's filters instead (one provider; the keyless verticals do not join)."
+          },
+          "contact_sheet": {
+            "type": "boolean",
+            "description": "With intent=\"image\", fetch top thumbnails (SSRF-guarded) and return an inline rank-badged 3-column contact-sheet PNG alongside the URLs."
           }
         },
         "required": [

@@ -33,6 +33,8 @@ pub enum Class {
     Shell,
     /// 2xx, contract failed, and not a class we can name.
     Incomplete,
+    /// 2xx with no body or extractable content (e.g. HTTP 204 No Content, 0-byte 200).
+    Empty,
     /// No response at all (DNS, TLS, timeout, reset).
     Network,
     /// An HTTP error status with no wall markers.
@@ -220,7 +222,7 @@ const UNSUPPORTED_CLIENT: &[&str] = &[
 ];
 
 /// A refusal with no page of its own.
-const REFUSALS: &[&str] = &[
+pub(crate) const REFUSALS: &[&str] = &[
     "access denied",
     "you don't have permission to access",
     "request blocked",
@@ -229,6 +231,29 @@ const REFUSALS: &[&str] = &[
     "rate limit",
     "too many requests",
 ];
+
+/// A page of at most this much markup is an interstitial: a challenge page
+/// carries its widget and almost nothing else.
+const INTERSTITIAL_MAX_BYTES: usize = 64 * 1024;
+
+/// Is a human-widget vendor's widget actually placed on this page? The element
+/// a site embeds (`g-recaptcha`, `h-captcha`, `cf-turnstile` on a tag, or a
+/// `data-sitekey` beside one) is proof; a challenge page's own small size is
+/// the other. A vendor script referenced by a large application bundle is
+/// neither: those bundles load every widget they might ever show.
+fn widget_mounted(body: &str, lower: &str) -> bool {
+    let element = ["g-recaptcha", "h-captcha", "cf-turnstile", "data-sitekey"]
+        .iter()
+        .any(|marker| lower.contains(marker));
+    if element {
+        return true;
+    }
+    if body.len() > INTERSTITIAL_MAX_BYTES {
+        return false;
+    }
+    // A small page that names the widget's script is the widget's own page.
+    lower.contains("<script") && text_chars(lower) < 1_500
+}
 
 pub struct Evidence<'a> {
     pub status: u16,
@@ -301,19 +326,19 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
             Class::WallProgram,
             "x-amzn-waf-action",
         ))
-    } else if header("x-datadome").is_some() || header("x-datadome-cid").is_some() {
-        Some((
-            "datadome",
-            "automated-traffic check",
-            Class::WallInteraction,
-            "x-datadome",
-        ))
     } else if header("cf-mitigated").is_some() {
         Some((
             "cloudflare",
             "managed challenge",
             Class::WallProgram,
             "cf-mitigated",
+        ))
+    } else if header("x-datadome").is_some() || header("x-datadome-cid").is_some() {
+        Some((
+            "datadome",
+            "automated-traffic check",
+            Class::WallInteraction,
+            "x-datadome",
         ))
     } else if header("x-px").is_some() || header("x-px-block").is_some() {
         Some(("perimeterx", "human check", Class::WallInteraction, "x-px"))
@@ -352,23 +377,17 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
         };
     }
 
-    // A 2xx with no document and no other marker is a challenge stub, not an
-    // incomplete page: the origin accepted the request and gave nothing back.
-    let empty_body = evidence.body.trim().len() < 120
-        && !evidence.body.contains("<script")
-        && !evidence.body.contains("id=\"root\"");
-    if empty_body
-        && (200..300).contains(&evidence.status)
-        && (evidence.status == 202 || evidence.status == 204 || evidence.body.trim().is_empty())
+    // A 2xx with no body (204 No Content, 205 Reset Content, or a 0-byte /
+    // whitespace-only 200/202 after all WAF challenge headers have already been
+    // checked above) is an empty response, not a bot wall.
+    if evidence.status == 204
+        || evidence.status == 205
+        || ((200..300).contains(&evidence.status) && evidence.body.trim().is_empty())
     {
         found.push("empty 2xx".into());
         return Verdict {
-            class: Class::WallProgram,
-            wall: Some(Wall {
-                vendor: "unknown".into(),
-                marker: "empty 2xx".into(),
-                asks: "challenge",
-            }),
+            class: Class::Empty,
+            wall: None,
             evidence: found,
         };
     }
@@ -392,6 +411,31 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
         if let Some(marker) = signature.markers.iter().find(|marker| {
             let m_low = marker.to_ascii_lowercase();
             if !lower.contains(&m_low) {
+                return false;
+            }
+            // A human widget decides a page only where the widget is *on* the
+            // page. Pinterest's search application is 1.2 MB of bundle that
+            // loads `gstatic.com/recaptcha` from its own loader while showing
+            // pins: a string in a program is not a check. The widget counts
+            // when its element is in the markup, or when the page is small
+            // enough to be the interstitial the widget sits in.
+            if matches!(signature.vendor, "turnstile" | "recaptcha" | "hcaptcha")
+                && !widget_mounted(evidence.body, &lower)
+            {
+                return false;
+            }
+            // Kasada's sensor loads on every page of the sites that use it, the
+            // way Cloudflare's passive detections do: a 2xx application page
+            // that ships `kpsdk` is serving its content, not asking for a
+            // program. The vendor's challenge is a small page of its own (or a
+            // refusal carrying its request header).
+            if signature.vendor == "kasada"
+                && !evidence
+                    .headers
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("x-kpsdk-ct"))
+                && evidence.body.len() > INTERSTITIAL_MAX_BYTES
+            {
                 return false;
             }
             // Cloudflare injects passive JS Detections (`/cdn-cgi/challenge-platform/scripts/jsd/`)
@@ -458,9 +502,7 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
     }
 
     if matches!(evidence.status, 401 | 403 | 407 | 429 | 503 | 999) {
-        if let Some(phrase) = REFUSALS.iter().find(|phrase| lower.contains(*phrase)) {
-            found.push(format!("refusal:{phrase}"));
-        }
+        let refusal = REFUSALS.iter().find(|phrase| lower.contains(*phrase));
         // Akamai's edge refuses a client before any sensor runs and names itself
         // only in headers: its server, and Bot Manager's cookies on the refusal.
         let akamai_edge = header("server")
@@ -472,19 +514,31 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
                     .iter()
                     .any(|name| value.starts_with(name))
         });
-        let wall = (akamai_edge && bot_manager).then(|| {
-            found.push("akamai:edge refusal".into());
-            Wall {
-                vendor: "akamai".into(),
-                marker: "AkamaiGHost + bot manager cookie".into(),
-                asks: "edge refusal of this client",
+        // A plain 503 with no vendor/WAF/refusal signal (all WAF signatures and
+        // challenge headers were already checked above) is a transient origin
+        // server error (HttpError), not an identity bot wall.
+        let is_plain_503 = evidence.status == 503
+            && refusal.is_none()
+            && !(akamai_edge && bot_manager)
+            && header("cf-ray").is_none();
+        if !is_plain_503 {
+            if let Some(phrase) = refusal {
+                found.push(format!("refusal:{phrase}"));
             }
-        });
-        return Verdict {
-            class: Class::WallIdentity,
-            wall,
-            evidence: found,
-        };
+            let wall = (akamai_edge && bot_manager).then(|| {
+                found.push("akamai:edge refusal".into());
+                Wall {
+                    vendor: "akamai".into(),
+                    marker: "AkamaiGHost + bot manager cookie".into(),
+                    asks: "edge refusal of this client",
+                }
+            });
+            return Verdict {
+                class: Class::WallIdentity,
+                wall,
+                evidence: found,
+            };
+        }
     }
 
     if evidence.status >= 400 {
@@ -880,5 +934,33 @@ async function submitSolve(nonce) { await fetch("/_pow/solve", {method: "POST"})
     #[test]
     fn transport_failure_is_network() {
         assert_eq!(class_of(0, "", false), Class::Network);
+    }
+
+    #[test]
+    fn empty_2xx_is_empty_not_wall_and_plain_503_is_http_error() {
+        assert_eq!(class_of(204, "", false), Class::Empty);
+        assert_eq!(class_of(205, "", false), Class::Empty);
+        assert_eq!(class_of(200, "", false), Class::Empty);
+        assert_eq!(class_of(200, "   \n\t ", false), Class::Empty);
+        // Plain origin 503 with no vendor/WAF signal is HttpError, not WallIdentity.
+        assert_eq!(class_of(503, "", false), Class::HttpError);
+        assert_eq!(class_of(500, "", false), Class::HttpError);
+        assert_eq!(class_of(502, "Bad Gateway", false), Class::HttpError);
+        // Negative: Cloudflare 503 with cf-ray stays a wall.
+        let cf_503 = classify(Evidence {
+            status: 503,
+            body: "<html><title>Just a moment...</title></html>",
+            content_ok: false,
+            headers: &[("cf-ray".into(), "abc".into())],
+        });
+        assert_ne!(cf_503.class, Class::HttpError);
+        // Negative: AWS WAF 202 with header stays a challenge wall, not Empty.
+        let aws_202 = classify(Evidence {
+            status: 202,
+            body: "",
+            content_ok: false,
+            headers: &[("x-amzn-waf-action".into(), "challenge".into())],
+        });
+        assert_eq!(aws_202.class, Class::WallProgram);
     }
 }
