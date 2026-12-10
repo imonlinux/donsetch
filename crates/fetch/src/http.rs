@@ -167,10 +167,135 @@ pub fn unbase64(text: &str) -> Option<Vec<u8>> {
 /// The largest document body read: the product's own cap on a response.
 pub const DOCUMENT_BODY_MAX: usize = 64 << 20;
 
+/// Runtime backing a [`Wire`]: either owned (standalone `Worker::new`) or
+/// shared across all workers of a [`crate::Session`] so hyper's HTTP/2
+/// multiplexed connection pool stays live and shares one TLS connection per
+/// `(identity, proxy, guard, http1_only)` across concurrent fetches.
+enum WireRuntime {
+    Owned(Option<tokio::runtime::Runtime>),
+    Shared(tokio::runtime::Handle),
+}
+
+/// Shared HTTP/2 connection pool + 2-thread Tokio I/O runtime owned by one
+/// [`crate::Session`]. Concurrent workers share `wreq::Client` handles by
+/// `(identity, proxy, guard_key, http1_only)` so parallel crawls and batch
+/// fetches multiplex HTTP/2 streams over a single warm TLS connection with
+/// zero per-request thread spawns or redundant handshakes.
+pub struct SharedPool {
+    runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
+    clients: std::sync::Mutex<std::collections::HashMap<SharedClientKey, wreq::Client>>,
+}
+
+pub type SharedClientKey = (&'static str, Option<String>, Option<String>, bool);
+
+impl Default for SharedPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedPool {
+    pub fn new() -> Self {
+        Self {
+            runtime: std::sync::Mutex::new(None),
+            clients: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn handle(&self) -> Result<tokio::runtime::Handle, String> {
+        let mut guard = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(rt) = guard.as_ref() {
+            return Ok(rt.handle().clone());
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("donsetch-wire")
+            .enable_all()
+            .build()
+            .map_err(|error| format!("runtime: {error}"))?;
+        let handle = rt.handle().clone();
+        *guard = Some(rt);
+        Ok(handle)
+    }
+
+    /// Return a `Wire` backed by the shared runtime and pooled `wreq::Client`.
+    /// Private-host clients are created fresh (never cached across hosts) while
+    /// public-only and proxy clients stay pooled up to a bounded cap.
+    pub fn wire(
+        &self,
+        identity: &Identity,
+        guard: Option<&Arc<Guard>>,
+        proxy: Option<&str>,
+        private_host: Option<&str>,
+        http1_only: bool,
+    ) -> Result<Wire, String> {
+        let handle = self.handle()?;
+        let cacheable = private_host.is_none();
+        let key: SharedClientKey = (
+            identity.name,
+            proxy.map(str::to_string),
+            guard.map(|_| String::new()),
+            http1_only,
+        );
+        if cacheable {
+            let clients = self
+                .clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(client) = clients.get(&key) {
+                return Ok(Wire {
+                    client: client.clone(),
+                    runtime: WireRuntime::Shared(handle),
+                    max_body: None,
+                    guarded: false,
+                    policy: std::sync::Mutex::new(Policy::default()),
+                });
+            }
+        }
+        let mut client = build_client(identity, guard, proxy, false, http1_only)?;
+        if cacheable {
+            let mut clients = self
+                .clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            const MAX_SHARED_CLIENTS: usize = 16;
+            if clients.len() >= MAX_SHARED_CLIENTS {
+                clients.retain(|(_, p, _, _), _| p.is_none());
+                if clients.len() >= MAX_SHARED_CLIENTS {
+                    clients.clear();
+                }
+            }
+            // If another concurrent worker won the cold-start race and inserted
+            // first, adopt its pooled client so both workers multiplex over the
+            // exact same HTTP/2 connection instead of holding an orphan pool.
+            client = clients.entry(key).or_insert(client).clone();
+        }
+        Ok(Wire {
+            client,
+            runtime: WireRuntime::Shared(handle),
+            max_body: None,
+            guarded: false,
+            policy: std::sync::Mutex::new(Policy::default()),
+        })
+    }
+}
+
+impl Drop for SharedPool {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.runtime.lock() {
+            if let Some(rt) = guard.take() {
+                rt.shutdown_background();
+            }
+        }
+    }
+}
+
 pub struct Wire {
     client: wreq::Client,
-    /// Always `Some` until drop, which hands it to `shutdown_background`.
-    runtime: Option<tokio::runtime::Runtime>,
+    runtime: WireRuntime,
     /// Set on the engine's client: responses are read incrementally and refused
     /// past this many bytes, so a hostile server cannot fill memory inside the
     /// timeout. The document path leaves it unset.
@@ -336,6 +461,10 @@ pub fn default_hop(next: &str) -> Hop {
 /// respecting `Secure` and RFC 6265 §5.1.4 path boundaries.
 fn hop_cookie_header(original: Option<&str>, set: &[SetCookie], url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(str::to_ascii_lowercase);
     let path = parsed.as_ref().map(|u| u.path()).unwrap_or("/");
     let is_https = parsed.as_ref().is_some_and(|u| u.scheme() == "https");
     let mut jar: Vec<(String, String)> = original
@@ -348,6 +477,19 @@ fn hop_cookie_header(original: Option<&str>, set: &[SetCookie], url: &str) -> Op
         .collect();
     let now = unix_now();
     for cookie in set {
+        if !crate::state::cookie_prefix_valid_parts(
+            &cookie.name,
+            cookie.secure,
+            cookie.domain.as_deref(),
+            cookie.path.as_deref(),
+        ) {
+            continue;
+        }
+        if let Some(ref h) = host {
+            if crate::state::cookie_storage_target(h, cookie.domain.as_deref()).is_none() {
+                continue;
+            }
+        }
         if cookie.secure && !is_https {
             continue;
         }
@@ -369,6 +511,23 @@ fn hop_cookie_header(original: Option<&str>, set: &[SetCookie], url: &str) -> Op
 
 /// Headers that validate one URL's cached copy; a redirect hop never carries them.
 const CONDITIONALS: &[&str] = &["if-none-match", "if-modified-since"];
+
+/// Sensitive headers that must never be forwarded across a cross-origin redirect.
+const CROSS_ORIGIN_STRIP: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "origin",
+    "x-api-key",
+    "api-key",
+];
+
+fn origin_tuple(url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_ascii_lowercase(), host, port))
+}
 
 /// Recompute `Sec-Fetch-Site` across a redirect chain monotonically: once a
 /// chain crosses sites it stays `cross-site`, once it crosses origins on the
@@ -499,8 +658,10 @@ fn describe(error: &wreq::Error) -> String {
 // there), and a caller may drop its session anywhere: shut down without waiting.
 impl Drop for Wire {
     fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
+        if let WireRuntime::Owned(slot) = &mut self.runtime {
+            if let Some(runtime) = slot.take() {
+                runtime.shutdown_background();
+            }
         }
     }
 }
@@ -697,6 +858,96 @@ fn masked(raw: &str) -> String {
     }
 }
 
+fn build_client(
+    identity: &Identity,
+    guard: Option<&Arc<Guard>>,
+    proxy: Option<&str>,
+    guard_redirects: bool,
+    http1_only: bool,
+) -> Result<wreq::Client, String> {
+    let mut builder = wreq::Client::builder()
+        // Hops are followed by `Wire::call`, one request each, so every hop
+        // is asked of the caller's guard before it is dialed and a cached
+        // page's validators never ride one. The engine's client overrides
+        // this with its guard's policy below.
+        .redirect(wreq::redirect::Policy::none())
+        // No hidden retries: a 429 is information the fetcher acts on, not
+        // something a library should hide behind a backoff.
+        .retry(wreq::retry::Policy::never())
+        .connect_timeout(Duration::from_millis(2500))
+        .timeout(Duration::from_secs(8))
+        // Keep the peer chain on the response: the compromised-CA list is
+        // checked after the handshake because wreq exposes no verify hook.
+        .tls_info(true)
+        // One identity, one shared pool: HTTP/2 multiplexes all concurrent
+        // streams over one TLS connection, while 6 idle connections per host
+        // keep concurrent HTTP/1.1 origins warm and reclaim after 45s.
+        .pool_max_idle_per_host(6)
+        .pool_idle_timeout(Duration::from_secs(45));
+    if let Some(roots) = trust_roots() {
+        builder = builder.tls_cert_store(roots);
+    }
+    if let Some(guard) = guard {
+        if guard_redirects {
+            builder = builder.redirect(guard.redirect_policy());
+        }
+        builder = builder.dns_resolver(guard.resolver());
+    }
+    if let Some(proxy) = proxy {
+        // Through a proxy the name is resolved on the proxy's side: the
+        // guard still refuses literal private addresses before any socket.
+        // wreq accepts a proxy URL its matcher cannot read, keeps no proxy
+        // for it and dials the target direct, so it is only ever handed
+        // the URL `proxy_url` read. Its own error is stripped of the URL,
+        // which carries the credentials.
+        let url = proxy_url(proxy).map_err(|error| format!("proxy: {error}"))?;
+        let proxy =
+            wreq::Proxy::all(url).map_err(|error| format!("proxy: {}", error.without_uri()))?;
+        builder = builder.proxy(proxy);
+    } else {
+        // wreq's builder otherwise reads HTTP_PROXY, HTTPS_PROXY and
+        // ALL_PROXY itself (auto_sys_proxy, on unless proxy() or
+        // no_proxy() is called). The caller chose the route: with none
+        // handed over, the client is direct.
+        builder = builder.no_proxy();
+    }
+    if let Some(mut emulation) = identity.emulation() {
+        if identity.name.starts_with("chrome") {
+            let mut ordered = wreq::header::OrigHeaderMap::new();
+            for name in CHROME_DOCUMENT_ORDER {
+                ordered.insert(*name);
+            }
+            // Anything the profile carries beyond that list keeps its place,
+            // appended in its own order.
+            ordered.extend(std::mem::take(&mut emulation.orig_headers));
+            emulation.orig_headers = ordered;
+        }
+        builder = builder.emulation(emulation);
+        // Chrome (and only Chrome) permutes ClientHello extension order on
+        // every connection: BoringSSL's permute_extensions. Without it our
+        // JA3 is one fixed hash — a stable fingerprint no real Chrome has.
+        // Firefox and Safari send a fixed order, so permuting them would be
+        // its own lie.
+        if identity.name.starts_with("chrome") || http1_only {
+            let mut options = builder_options(identity);
+            if identity.name.starts_with("chrome") {
+                options.permute_extensions = Some(true);
+            }
+            if http1_only {
+                options.alpn_protocols = Some(std::borrow::Cow::Borrowed(&[
+                    wreq::tls::AlpnProtocol::HTTP1,
+                ]));
+                options.alps_protocols = None;
+            }
+            builder = builder.tls_options(options);
+        }
+    }
+    if http1_only {
+        builder = builder.http1_only();
+    }
+    builder.build().map_err(|error| format!("client: {error}"))
+}
+
 impl Wire {
     /// A client that presents `identity` coherently, through an egress proxy (`http://`, `https://`,
     /// `socks5://` URL, credentials in the userinfo), or direct when `None`: the proxy variables of
@@ -753,92 +1004,10 @@ impl Wire {
             .enable_all()
             .build()
             .map_err(|error| format!("runtime: {error}"))?;
-        let mut builder = wreq::Client::builder()
-            // Hops are followed by `Wire::call`, one request each, so every hop
-            // is asked of the caller's guard before it is dialed and a cached
-            // page's validators never ride one. The engine's client overrides
-            // this with its guard's policy below.
-            .redirect(wreq::redirect::Policy::none())
-            // No hidden retries: a 429 is information the fetcher acts on, not
-            // something a library should hide behind a backoff.
-            .retry(wreq::retry::Policy::never())
-            .connect_timeout(Duration::from_millis(2500))
-            .timeout(Duration::from_secs(8))
-            // Keep the peer chain on the response: the compromised-CA list is
-            // checked after the handshake because wreq exposes no verify hook.
-            .tls_info(true)
-            // One identity, one pool: HTTP/2 multiplexes streams per host, so 2
-            // idle connections per host with a 45s idle timeout keep hot origins
-            // instant while reclaiming idle TLS/socket buffers promptly.
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(Duration::from_secs(45));
-        if let Some(roots) = trust_roots() {
-            builder = builder.tls_cert_store(roots);
-        }
-        if let Some(guard) = guard {
-            if guard_redirects {
-                builder = builder.redirect(guard.redirect_policy());
-            }
-            builder = builder.dns_resolver(guard.resolver());
-        }
-        if let Some(proxy) = proxy {
-            // Through a proxy the name is resolved on the proxy's side: the
-            // guard still refuses literal private addresses before any socket.
-            // wreq accepts a proxy URL its matcher cannot read, keeps no proxy
-            // for it and dials the target direct, so it is only ever handed
-            // the URL `proxy_url` read. Its own error is stripped of the URL,
-            // which carries the credentials.
-            let url = proxy_url(proxy).map_err(|error| format!("proxy: {error}"))?;
-            let proxy =
-                wreq::Proxy::all(url).map_err(|error| format!("proxy: {}", error.without_uri()))?;
-            builder = builder.proxy(proxy);
-        } else {
-            // wreq's builder otherwise reads HTTP_PROXY, HTTPS_PROXY and
-            // ALL_PROXY itself (auto_sys_proxy, on unless proxy() or
-            // no_proxy() is called). The caller chose the route: with none
-            // handed over, the client is direct.
-            builder = builder.no_proxy();
-        }
-        if let Some(mut emulation) = identity.emulation() {
-            if identity.name.starts_with("chrome") {
-                let mut ordered = wreq::header::OrigHeaderMap::new();
-                for name in CHROME_DOCUMENT_ORDER {
-                    ordered.insert(*name);
-                }
-                // Anything the profile carries beyond that list keeps its place,
-                // appended in its own order.
-                ordered.extend(std::mem::take(&mut emulation.orig_headers));
-                emulation.orig_headers = ordered;
-            }
-            builder = builder.emulation(emulation);
-            // Chrome (and only Chrome) permutes ClientHello extension order on
-            // every connection: BoringSSL's permute_extensions. Without it our
-            // JA3 is one fixed hash — a stable fingerprint no real Chrome has.
-            // Firefox and Safari send a fixed order, so permuting them would be
-            // its own lie.
-            if identity.name.starts_with("chrome") || http1_only {
-                let mut options = builder_options(identity);
-                if identity.name.starts_with("chrome") {
-                    options.permute_extensions = Some(true);
-                }
-                if http1_only {
-                    options.alpn_protocols = Some(std::borrow::Cow::Borrowed(&[
-                        wreq::tls::AlpnProtocol::HTTP1,
-                    ]));
-                    options.alps_protocols = None;
-                }
-                builder = builder.tls_options(options);
-            }
-        }
-        if http1_only {
-            builder = builder.http1_only();
-        }
-        let client = builder
-            .build()
-            .map_err(|error| format!("client: {error}"))?;
+        let client = build_client(identity, guard, proxy, guard_redirects, http1_only)?;
         Ok(Self {
             client,
-            runtime: Some(runtime),
+            runtime: WireRuntime::Owned(Some(runtime)),
             // Only the engine's subresource wire enforces the 8 MiB per-op
             // response cap. A document wire with a DNS resolver guard keeps the
             // full DOCUMENT_BODY_MAX (64 MiB) so large PDFs/images are not
@@ -997,6 +1166,7 @@ impl Wire {
         }
         let started = Instant::now();
         let first = host_and_scheme(call.url);
+        let first_origin = origin_tuple(call.url);
         let mut extra: Vec<(&str, &str)> = call.extra.to_vec();
         if call.kind == Kind::Navigate {
             for (name, value) in &policy.navigation {
@@ -1026,6 +1196,7 @@ impl Wire {
         for hop in 0..=REDIRECTS_MAX {
             let here = host_and_scheme(&url);
             let same = here.is_some() && here == first;
+            let same_origin = first_origin.is_some() && origin_tuple(&url) == first_origin;
             // A browser's next hop carries what the redirect just set on that
             // same `(host, scheme)` — including after `http -> https` or
             // `apex -> www` transitions — without leaking across origins.
@@ -1051,7 +1222,17 @@ impl Wire {
                     {
                         continue;
                     }
-                    if downgraded_to_get && name.eq_ignore_ascii_case("content-type") {
+                    if downgraded_to_get
+                        && (name.eq_ignore_ascii_case("content-type")
+                            || name.eq_ignore_ascii_case("content-length"))
+                    {
+                        continue;
+                    }
+                    if !same_origin
+                        && CROSS_ORIGIN_STRIP
+                            .iter()
+                            .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+                    {
                         continue;
                     }
                     if name.eq_ignore_ascii_case("sec-fetch-site") {
@@ -1073,19 +1254,20 @@ impl Wire {
                     .map(|(n, v)| (n.as_str(), v.as_str()))
                     .collect()
             };
+            let left = budget.saturating_sub(started.elapsed());
             let mut response = self.send(
                 identity,
                 Call {
                     method: &method,
                     url: &url,
                     cookie: hop_cookie.as_deref(),
-                    timeout: call.timeout.saturating_sub(started.elapsed()),
+                    timeout: left.min(policy.request_max),
                     extra: &headers,
                     body,
                     cap: call.cap,
                     kind: call.kind,
                 },
-                budget.saturating_sub(started.elapsed()),
+                left,
             )?;
             if same {
                 kept.append(&mut response.cookies);
@@ -1172,26 +1354,38 @@ impl Wire {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let request = prepare_request(&self.client, identity, &call, budget)?;
-        let runtime = self
-            .runtime
-            .as_ref()
-            .expect("a wire's runtime lives until drop");
         let url_owned = call.url.to_string();
         let timeout = call.timeout;
         let cap = call.cap;
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let client_fut =
-                execute_prepared_request(request, url_owned, timeout, budget, cap, policy);
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(|| runtime.block_on(client_fut))
-                    .join()
-                    .unwrap_or_else(|_| Err("request: sync worker panicked".to_string()))
-            })
-        } else {
-            runtime.block_on(execute_prepared_request(
-                request, url_owned, timeout, budget, cap, policy,
-            ))
+        match &self.runtime {
+            WireRuntime::Shared(handle) => {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                handle.spawn(async move {
+                    let res =
+                        execute_prepared_request(request, url_owned, timeout, budget, cap, policy)
+                            .await;
+                    let _ = tx.send(res);
+                });
+                rx.recv()
+                    .unwrap_or_else(|_| Err("request: shared wire worker dropped".to_string()))
+            }
+            WireRuntime::Owned(slot) => {
+                let runtime = slot.as_ref().expect("a wire's runtime lives until drop");
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let client_fut =
+                        execute_prepared_request(request, url_owned, timeout, budget, cap, policy);
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| runtime.block_on(client_fut))
+                            .join()
+                            .unwrap_or_else(|_| Err("request: sync worker panicked".to_string()))
+                    })
+                } else {
+                    runtime.block_on(execute_prepared_request(
+                        request, url_owned, timeout, budget, cap, policy,
+                    ))
+                }
+            }
         }
     }
 }

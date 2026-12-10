@@ -1,5 +1,107 @@
 # Changelog
 
+## [5.7.11] - 2026-12-11
+
+### Security
+
+- **Cross-site cookie isolation across JS-gate reloads, redirects, PSL boundaries, and Tier-2 browser harvests (`GHSA-5v3c-67g8-pmr9`, credited to `@Mart-Bogdan`):**
+  - Scoped `response.cookies` and `lane.cookies` in `content_lane` JS-gate reloads to `response.url`'s host before reloading, stored only `reloaded.cookies` under the reload's final host, looked up the post-reload V8 jar from `reloaded.url`, and bound `lane.cookies` / mined replay contracts / `final_url` to the reloaded document's actual host (`crates/fetch/src/fetch.rs`).
+  - Fixed all sibling redirect cookie/credential host mismatches in `crates/fetch/src/fetch.rs` (`follow_page_navigation`, `answer_siteground`, `answer_pow`, arrival priming, unfollowed redirects, Akamai handoff, engine mint lookup at `engine_url`, and mint/credential ledger host alignment).
+  - Enforced RFC 6265 §5.3 steps 5–6 and RFC 6265bis cookie prefixes in `crates/fetch/src/state.rs` and `http.rs` (`hop_cookie_header`): rejected cross-site/mismatched `Domain` attributes instead of re-binding them as host-only cookies, switched `site_of` and domain checks to the full Public Suffix List (`psl`, isolating `github.io`, `pages.dev`, `vercel.app`, `co.uk`, etc.), and enforced `__Secure-` / `__Host-` prefix invariants.
+  - Queried CDP `Network.getCookies` for the canonical landed URL only (`src/fetch/browser/mod.rs`), filtered harvested cookies to `proof_host`, and preserved Chrome CDP host-only semantics (non-dotted domains stay host-only instead of being promoted to subdomain-wide cookies in `src/fetch/browser/harvest.rs`).
+- **Tier-2 artifact confinement & SSRF hardening:**
+  - Confined `full payload:` artifact reads and deletions in `src/fetch/browser/render.rs` (`read_in_lane`) to non-symlink regular files inside the lane's canonical directory, and anchored `cookie_step_cookies` after the `eval` boundary so untrusted visible page text from `see` can never read/delete local files or spoof cookie steps.
+  - Enforced `ensure_url_safe` on Tier-2 landed/navigated main-frame URLs after `verify_render_ownership` (`src/fetch/browser/mod.rs`), validated literal private/loopback IPs and redirect hops in `prove_cookies` / `prove_contract` (`crates/fetch/src/fetch.rs`, `src/fetch/layer.rs`), blocked URL credentials and `localhost` / `*.localhost` in `Guard::check_url` (`crates/fetch/src/envelope.rs`) and trailing-dot `*.localhost.` in `is_ssrf_host` (`src/fetch/guards.rs`).
+- **Transport, OCR, updater, and credential hygiene:**
+  - Stripped `Authorization`, `Proxy-Authorization`, `Cookie`, `Origin`, `X-Api-Key`, and `Api-Key` headers on cross-origin redirects and `Content-Length` on POST→GET downgrades (`crates/fetch/src/http.rs`), and enforced strict `(scheme, host, port)` same-origin checks for V8 module/prefetch cookies (`crates/fetch/src/engine.rs`).
+  - Switched `image_text` OCR image downloads to a cookie-less, 5 MiB wire-capped, SSRF- and rule-guarded one-shot fetch (`src/fetch/layer.rs`, `src/mcp/server/fetch_tool.rs`).
+  - Rejected symlink/hardlink/non-regular entries and capped decompressed bytes (512 MiB) in `donsetch update` tarball extraction (`src/cli/update.rs`), tightened `Origin` scheme (`http`/`https`) and multi-header `Origin`/`Host` validation in `src/mcp/http.rs`, and redacted proxy URLs via `reqwest::Error::without_url()` across bypass, YouTube, download, Bladebro install, and OCR download errors.
+
+### Fixed
+
+- **Preserved image-only links and inline images for `image_text` OCR (`#507`, reported by `@Mart-Bogdan`):**
+  - Anchors wrapping only `<img>` elements (`<a href="..."><img alt="..."></a>`, including inside `<span>` or block cards) now fall back to the image's `alt` text (or `aria-label`/`title`, or `[image](url)` for alt-less content images when `links` is enabled) instead of being dropped, while skipping tiny `< 40px` decorative icons, spacers, and `#fragment` links (`src/extract/inline.rs`, `src/extract/blocks.rs`).
+  - Collected non-icon inline `<img>` elements inside `<ul>`/`<ol>`, `<p>`, `<table>`, `<blockquote>`, and `<dl>` (skipping `data:`/`blob:`/`about:` lazy-load placeholders in favor of `data-src`/`data-lazy-src`/`data-original`) so `ex.images` and `image_text: true` discover content images inside lists and articles (`src/extract/blocks.rs`).
+- **Bladebro companion upgraded to `v4.9.1` with anti-downgrade protection (reported by `@Mart-Bogdan`):**
+  - Bumped the bundled/pinned native Bladebro companion from `v4.8.4` to `v4.9.1` across CI release tarballs (`.github/workflows/ci.yml`), `Dockerfile`, and `src/fetch/browser/install.rs`.
+  - Prevented `donsetch update` (`src/cli/update.rs`) and `npm/install.js` from overwriting a strictly newer user-installed Bladebro binary with an older bundled copy.
+- **Synced `npm/README.md`:** updated setup commands (`donsetch setup`) and current sponsorship tiers to match the main `README.md`.
+
+### Performance
+
+- Reused the already-rendered neutral document in `src/extract/mod.rs` on default reads (`focus: None, include_links: false`), eliminating a duplicate `render::render` + `collapse_repeats` pass on every HTML and PDF extraction.
+- Added a zero-allocation `Cow::Borrowed` fast path to `escape_md_text` and a `?`-presence short-circuit to `strip_trackers` (`src/extract/inline.rs`), computed `Block::chars()` without heap allocations (`src/extract/blocks.rs`), and consolidated `<meta>` scanning into a single pass with `LazyLock`-cached CSS selectors across `metadata.rs`, `language.rs`, and `score.rs`.
+
+## [5.7.10] - 2026-12-08
+
+### Fixed
+
+- **Docker source builds (`#506`):** kept `bench/live.rs` in `.dockerignore` (`bench/*` + `!bench/live.rs`) and copied it in `Dockerfile`, fixing `docker build` / `docker compose build` failures caused by `src/search/bench.rs`'s `#[path = "../../bench/live.rs"]` module.
+- **Eliminated 7 release-abort (`panic = "abort"`) slicing crashes on untrusted input:** aligned UTF-8 char boundaries in Tier-2 challenge/error checks (`src/fetch/browser/render.rs`, `src/fetch/browser/judge.rs`), proxy probe error snippets (`src/cli/proxy.rs`), GDELT `seendate` parsing (`src/search/news.rs`), and `window_from_str` (`src/search/contract.rs`); used checked slicing for malformed Google CSE JSONP (`src/search/cse.rs`); and validated 64-hex SHA-256 manifests upfront in `donsetch update` (`src/cli/update.rs`) before downloading release tarballs.
+- **MCP supervisor, stdio cancellation, and Tier-2 browser reliability:**
+  - Fixed three MCP supervisor replay/drain races (`src/mcp/supervisor.rs`): feed requests into `ReplayState` before writing child stdin, kill/wait the dead child and drain its stdout forwarder before snapshotting replay on mid-write crash, and await the stdout forwarder on EOF drain before exiting.
+  - Pre-registered `tools/call` cancellation handles before `tokio::spawn` in `src/mcp/stdio.rs` so fast `notifications/cancelled` frames are never lost.
+  - Enforced the global `browser.tier = off` kill-switch on Tier-2 render cache lookups (`src/mcp/server/fetch_tool.rs`), bounded all DevTools socket/WebSocket/sensor awaits with explicit timeouts (`src/fetch/browser/cdp.rs`), moved Bladebro stdin writes inside `tokio::time::timeout` (`src/fetch/browser/lane.rs`), failed over across configured proxy routes when fetching Bladebro `.sha256` manifests/tags, and made Windows install backup paths PID/sequence-unique (`src/fetch/browser/install.rs`).
+- **Crawl correctness, safety, and pacing (`src/crawl/`):**
+  - Evaluated `scope_allowed` and `robots.txt` before locale deduplication (`src/crawl/model/inventory.rs`) so out-of-scope translations never shadow allowed twins or bypass `robots.txt` / `exclude_paths`, and routed inventory gzip decoding through `sitemap::maybe_gunzip` (64 MiB cap) instead of unbounded `GzDecoder::read_to_end`.
+  - Fixed `Governor::on_success` backoff compression (`src/crawl/governor.rs`) which previously multiplied after `.min(...)` (expanding waits up to 12× on recovery and clobbering `Crawl-delay`).
+  - Deduplicated pages before computing boilerplate document frequency in `src/crawl/digest.rs` (preventing duplicate pages from stripping kept originals to `*(headings only)*` and removing duplicate markdown parsing), included `ready_len` in sliding-window `host_budget` checks (`src/crawl/executor.rs`), and used `write_private_atomic` + `spawn_blocking` pruning in `src/crawl/host_pace.rs`.
+- **Fetch engine state, cookies, and redirect timeouts (`crates/fetch/`):**
+  - Propagated `vendor_priors` decay/removals from `record_wall` through `State::absorb`, evicted domain-scoped parent-bucket clearance cookies in `State::drop_credential`, preserved separate host-only vs. domain-scoped cookies on apex hosts (`crates/fetch/src/state.rs`), and fixed `Session::mutate`'s multi-lock race (`crates/fetch/src/lib.rs`).
+  - Preserved JS-gate minted and reload cookies across `content_lane` reloads, replaced raw `std::thread::sleep` pacing with cancellable deadline-bounded `nap`, recorded minted credentials under `page_host` consistently (`crates/fetch/src/fetch.rs`), and computed per-hop redirect timeouts from remaining budget (`crates/fetch/src/http.rs`).
+- **Search, BYOK, extraction, and CLI correctness:**
+  - Zero-padded single-digit RSS days in `rss_date_to_iso` (`src/search/verticals.rs`), loaded persisted `trust_intent` before fallback seeding (`src/search/persist.rs`), added `rd.search.yahoo.com` to SERP/redirect matching (`src/search/engines.rs`), and respected `state.no_disk_state` + atomic writes in `src/search/news.rs`.
+  - Stopped normal HTTP 429 rate limits from permanently disabling Brave Search and SerpApi keys as `CreditDepleted`, scrubbed SerpApi/Bright Data secrets *before* error-body truncation, and percent-decoded Basic Auth credentials in `search.searxng_url` (`src/search/byok/`).
+  - Restricted HTML5 charset prescanning to `<meta>` tags (ignoring prose/comments), mapped UTF-16/replacement labels safely to UTF-8 (`src/extract/charset.rs`), preserved percent-encoded query params in `strip_trackers` (`src/extract/inline.rs`), parsed leading-zero 3-decimal numbers like `$0.003` as decimals instead of `3.0` (`src/extract/amount.rs`), preserved nested replies under `[deleted]` Reddit comments (`src/extract/reddit.rs`), searched HN comments beyond #150 when `focus` is set (`src/extract/hn.rs`), and parsed raw JSON before HTML-entity unescaping (`src/extract/jsdata.rs`).
+  - Fixed broken `donsetch keys remove <plugin>` off-by-one argv vector (`src/cli/keys.rs`), made `Spec::first_unknown` skip `valued` flag arguments and stop at `--` (`src/cli/args.rs`), unified severity-ranked exit codes for non-JSON bulk `donsetch fetch` (`src/cli/tool.rs`), validated non-empty `--command` values in `donsetch setup` (`src/cli/mcp_setup/mod.rs`), scoped Hermes YAML child matching to direct `mcp_servers:` keys (`src/cli/mcp_setup/harnesses.rs`), and checked `GetExitCodeProcess == STILL_ACTIVE` on Windows (`src/cli/stop.rs`).
+
+### Performance
+
+- Replaced O(N²) linear slice scanning in `dossier::save` with a `HashSet` over the capped inventory (`src/crawl/model/dossier.rs`).
+- Reused the already-parsed SERP DOM in `shape_extract_doc` instead of parsing HTML twice (`src/search/engines.rs`), cached per-element CSS selectors with `LazyLock` in `blocks.rs`, `math.rs`, and `reddit.rs`, and eliminated per-DOM-node `Vec<String>` allocations in `src/extract/junk.rs`.
+
+### Dependencies
+
+- Updated `serde_json` to `1.0.157` (resolving `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`) and `pin-project-lite` to `0.2.19` (replacing yanked `0.2.17`).
+
+## [5.7.9] - 2026-12-06
+
+### Fixed
+
+- **Pass-2 challenge retry on Windows actually runs (#505):** the 5.7.8 retry plan opened with a `goto` step, which Bladebro does not have (v4.9.1 rejects the whole plan with `unknown action: "goto"` before launching Chrome), so pass 2 never ran on Windows; it now uses `navigate`. Under the one-command render every render also counts as cold, since each one starts its own Chrome whatever the lane's recorded warmth, so pass 2 may start when pass 1 took up to 20 s instead of 16 s; and pass 2 gets the whole remaining budget instead of 9 s, since it starts a new Chrome and takes about as long as pass 1. A pass 2 killed at 9 s also counted as a wasted reload, which stopped all later pass-2 retries on that host. Linux and macOS are unchanged.
+- **Honest Windows lane warmth & budget reservation (`src/fetch/browser/mod.rs`):** under Windows' one-command render, previously run lanes now report `Idle` (reserving Chrome restart time) instead of `Warm` (`0 ms`), keeping tier-2 deadline reservation in `fetch`/`crawl` and status reporting in `browser status` / `doctor` / `settings` accurate.
+- **Windows `clippy --all-targets` dead-code fix (`src/search/byok/mod.rs`):** gated test helper `ByokSearcher::search` with `#[cfg(all(test, unix))]` to match its `#[cfg(unix)]` test callers.
+- **Crawl `--mode map --focus` title matching & `llms.txt` link parsing (`src/crawl/model/inventory.rs`):** `ranked()` now scores and matches against stored `llms.txt` / seed-navigation titles instead of ignoring them (`""`), and `llms.txt` parsing now resolves root-relative markdown links (`/docs/...`) and handles preceding `[tag]` brackets on the same line.
+- **HTTP/2 cold-start client pool race (`crates/fetch/src/http.rs`):** concurrent cold-start workers calling `SharedPool::wire` now adopt the canonical inserted `wreq::Client` instead of holding an orphan pool.
+
+### Changed
+
+- **Faster crawl inventory discovery (`src/crawl/model/inventory.rs`):** skips speculative `/sitemap.xml` and `/sitemap_index.xml` 404 probes when `robots.txt` declares no sitemaps and `llms.txt` already supplies `>= 15` in-scope URLs (e.g. `react.dev`), and fetches declared / `<sitemapindex>` child sitemaps and focus-ranked hub pages concurrently within the existing request budget.
+
+## [5.7.8] - 2026-12-05
+
+### Added
+
+- **Tier-2 browser lifecycle trace under `debug.ghost` (#504):** with `donsetch settings set debug.ghost true` (or `DONGHOST_DEBUG=1`), every tier-2 render logs to stderr which fetch path asked for it (force, escalation, learned-host browser-first, post-extraction rescue, noscript hop), the lane lease and any lane skipped because another process holds it, the browser start and DevTools attach, pass-1/reload decisions, and every Bladebro process spawned with its arguments, exit status, duration and stderr. Lines carry the process id and a per-call fetch id, so browser launches can be counted per `web_fetch` call across overlapping calls and processes.
+- **Session-shared HTTP/2 connection pooling and adaptive sliding-window crawling:**
+  - `donsetch_fetch::Session` now shares a bounded `SharedPool` of pooled `wreq::Client` HTTP/2 connections and a 2-thread Tokio I/O runtime across concurrent workers, eliminating per-request OS thread spawns and redundant TLS handshakes across parallel crawls and batch fetches.
+  - `web_crawl` now executes proven-healthy hosts with a bounded sliding window (default `concurrency = 8`, ~20 ms jittered dispatch stagger, parallel HTML extraction, deterministic planned-order `pN` commits, and wave-batched durable job saves) while keeping 1-request wall protection on unproven hosts and dropping immediately to single-flight pacing on any `robots.txt` `Crawl-delay`, 429/503, transport error, EWMA latency stress, or classified wall.
+  - Reuses the preflighted seed response in both `run`/`full` and `diff` modes at 0 extra network requests when the seed appears in the plan.
+
+### Fixed
+
+- **One browser window per tier-2 render on Windows (#504 + pass-2 retry fix):** Bladebro on Windows does not keep a lane's daemon alive after the command that started it, so every Bladebro command launched its own Chrome, and a render that ran up to three commands (`state tabs`, `run`, `state cookies`) opened up to three browser windows. On Windows a render is now a single `bladebro run` command: no browser-start ping, no DevTools sensor, cookies read by a `cookies` step appended to the render and retry plans, no tab parking against an exited browser, and pass-2 challenge retries navigate directly to the target URL (`goto`) instead of reloading a fresh `about:blank` tab. Mined API-contract harvest is unavailable on Windows until Bladebro keeps its daemon alive; Linux and macOS are unchanged.
+- **Crawl speed and reliability fixes:**
+  - **Non-HTML / Markdown `.md` extraction quality (`src/extract/mod.rs`):** stopped hardcoding `quality: 0.0` on non-HTML text/markdown/JSON responses (which caused `web_crawl` to skip every `.md` page advertised by `llms.txt`, such as `react.dev/learn`), extracting YAML frontmatter or `# Heading` titles and stable page fingerprints while keeping empty bodies at `0.0`.
+  - **Root-seed redirect scope & section-root matching (`src/crawl/frontier.rs`):** preserved whole-site scope when a root `/` seed redirects to a landing page (such as `docs.firecrawl.dev` → `/introduction`), and matched section roots against their own `/*` include globs.
+  - **Eliminated double/triple crawl pacing taxes:** lifted the redundant 900 ms `donsetch-fetch` sleep on crawl requests so `Governor` owns crawl pacing, and tagged cross-process `host_pace` files with the writer PID so a process no longer sleeps 250 ms waiting on its own previous request.
+  - **Standalone single-page crawl fallback (`src/crawl/model/inventory.rs`):** kept a valid `200 ContentOk` seed page in its own inventory when it has zero same-host outlinks (e.g., `https://example.com`) instead of returning 0 pages.
+  - **CLI crawl stderr stats (`src/cli/tool.rs`):** read `read_chars` and `run.elapsed_ms` from v6 crawl responses so `donsetch crawl` reports real character counts and elapsed seconds on stderr instead of `0 chars · 0.0s`.
+
+### Dependencies
+
+- Bumped `psl` to `2.1.268` (#499), `zstd` to `0.14.5` (#500), `windows-sys` to `0.101.0` (#501), `zip` to `9.9.0` (#502), and `clap` to `4.6.10` (#503).
+
 ## [5.7.7] - 2026-12-02
 
 ### Fixed

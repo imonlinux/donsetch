@@ -3685,3 +3685,137 @@ fn an_ordinary_list_with_a_table_in_an_item_is_still_a_list() {
     assert!(out.contains("- First step"), "{out}");
     assert!(out.contains("- Second step"), "{out}");
 }
+
+#[test]
+fn markdown_document_gets_nonzero_quality_title_and_fingerprint() {
+    let md = "---\ntitle: Add React to an Existing Project\n---\n\nIf you want to add some interactivity to your existing project, you do not have to rewrite it in React. Render interactive components anywhere in your existing application.\n";
+    let r = extract(
+        md.as_bytes(),
+        "text/markdown; charset=utf-8",
+        "https://react.dev/learn/add-react-to-an-existing-project.md",
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r.title.as_deref(), Some("Add React to an Existing Project"));
+    assert!(
+        r.quality >= 0.7,
+        "expected real markdown quality >= 0.7, got {}",
+        r.quality
+    );
+    assert!(r.fingerprint.is_some());
+
+    // ATX heading fallback when there is no YAML frontmatter.
+    let atx = "# Quick Start\n\nWelcome to the documentation guide with plenty of real prose.\n";
+    let r2 = extract(
+        atx.as_bytes(),
+        "text/plain",
+        "https://example.com/guide.md",
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r2.title.as_deref(), Some("Quick Start"));
+    assert!(r2.quality >= 0.45);
+
+    // Negative: empty or whitespace-only text still scores 0.0 and has no fingerprint.
+    let empty = extract(
+        b"   \n\t  ",
+        "text/markdown",
+        "https://example.com/empty.md",
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(empty.quality, 0.0);
+    assert!(empty.fingerprint.is_none());
+}
+
+#[test]
+fn issue_507_image_only_links_and_inline_images_are_preserved() {
+    // Exact structure from kanjitisiki.com (#507): <ul><li><a><span><img alt="..."></span></a></li></ul>.
+    let html = r##"<!doctype html><html><head><title>⺗の検索結果 | 漢字辞典</title></head><body>
+    <div id="main">
+      <h1>⺗の検索結果</h1>
+      <p>「⺗」の検索結果です。</p>
+      <div class="kensaku-midasi">部首</div>
+      <ul class="kensaku kensaku-busyu">
+        <li class="kensaku-item"><a class="kensaku-card kensaku-card--imgonly" href="https://kanjitisiki.com/busyu/4kaku/02.html"><span class="kensaku-img"><img src="../busyu/busyu04-01-03.gif" alt="部首「⺗」"></span></a></li>
+        <li class="kensaku-item"><a href="https://kanjitisiki.com/busyu/4kaku/no-alt.html"><img src="../busyu/no-alt.png"></a></li>
+        <li class="kensaku-item"><a href="https://kanjitisiki.com/tracker"><img src="/px.gif" width="16" height="16"></a></li>
+        <li class="kensaku-item"><a href="#top"><img src="/arrow.png"></a></li>
+      </ul>
+      <p>Lazy diagram: <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="../busyu/lazy-diagram.png" alt="Stroke diagram"></p>
+      <p>※漢字を検索したい場合は「漢字/読み」を選択して、漢字1字、または読みを入力して検索してください。</p>
+    </div></body></html>"##;
+    let url = "https://kanjitisiki.com/search/search.php?kensaku=%E2%BA%97&how=auto";
+
+    let with_links = extract(
+        html.as_bytes(),
+        "text/html; charset=utf-8",
+        url,
+        &ExtractOptions {
+            include_links: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        with_links
+            .markdown
+            .contains("[部首「⺗」](https://kanjitisiki.com/busyu/4kaku/02.html)"),
+        "expected alt-text image link in markdown:\n{}",
+        with_links.markdown
+    );
+    assert!(
+        with_links
+            .markdown
+            .contains("[image](https://kanjitisiki.com/busyu/4kaku/no-alt.html)"),
+        "expected alt-less content image link in markdown:\n{}",
+        with_links.markdown
+    );
+    // Negative: tiny 16x16 icon without alt and #fragment alt-less image link stay dropped.
+    assert!(
+        !with_links
+            .markdown
+            .contains("https://kanjitisiki.com/tracker"),
+        "tiny 16x16 icon link should not appear:\n{}",
+        with_links.markdown
+    );
+    assert!(
+        !with_links.markdown.contains("#top"),
+        "fragment alt-less image link should not appear:\n{}",
+        with_links.markdown
+    );
+    // Inline images inside <ul><li> and lazy data-src inside <p> are surfaced for image_text OCR.
+    assert!(
+        with_links.images.iter().any(|(alt, src)| {
+            alt == "部首「⺗」" && src == "https://kanjitisiki.com/busyu/busyu04-01-03.gif"
+        }),
+        "expected radical gif in ex.images, got: {:?}",
+        with_links.images
+    );
+    assert!(
+        with_links.images.iter().any(|(alt, src)| {
+            alt == "Stroke diagram" && src == "https://kanjitisiki.com/busyu/lazy-diagram.png"
+        }),
+        "expected lazy data-src image in ex.images, got: {:?}",
+        with_links.images
+    );
+
+    // Without include_links: alt text still renders, alt-less image link does not emit bare "image" noise.
+    let no_links = extract(
+        html.as_bytes(),
+        "text/html; charset=utf-8",
+        url,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        no_links.markdown.contains("部首「⺗」"),
+        "{}",
+        no_links.markdown
+    );
+    assert!(
+        !no_links.markdown.contains("- image\n"),
+        "{}",
+        no_links.markdown
+    );
+}

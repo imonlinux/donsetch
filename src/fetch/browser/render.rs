@@ -225,6 +225,86 @@ pub fn reload_plan(page_budget: Duration) -> String {
     Value::Array(steps).to_string()
 }
 
+/// Pass-2 retry plan for a transient challenge: on a persistent warm lane
+/// (`one_command_render == false`, Linux/macOS), reloads the open tab; under
+/// the Windows one-command workaround (`one_command_render == true`), where
+/// pass 1's Chrome already exited and pass 2 launches a fresh `about:blank`
+/// tab, navigates directly to `url` so the persisted profile cookies are
+/// actually sent to the target instead of reloading `about:blank`.
+pub fn retry_plan_for(url: &str, page_budget: Duration, one_command_render: bool) -> String {
+    if !one_command_render {
+        return reload_plan(page_budget);
+    }
+    let seconds = page_budget.as_secs().clamp(3, 5);
+    let steps = vec![
+        serde_json::json!({ "action": "navigate", "url": url, "slim": true }),
+        serde_json::json!({
+            "action": "wait",
+            "condition": "js",
+            "js": READY,
+            "timeout": seconds,
+            "optional": true,
+            "slim": true,
+        }),
+        serde_json::json!({ "action": "see", "mode": "content", "slim": true }),
+        serde_json::json!({
+            "action": "eval",
+            "js": SNAPSHOT_JS,
+            "slim": true,
+        }),
+    ];
+    Value::Array(steps).to_string()
+}
+
+/// Append an optional `cookies` step to a render plan, so the lane's cookies
+/// come back from the render command itself. Returns the new plan and that
+/// step's 1-based number, for [`cookie_step_cookies`].
+///
+/// Used only by the one-command render (see `ONE_COMMAND_RENDER` in the
+/// parent module). The step is optional: a cookie read that fails never
+/// stops the run and so never costs the render.
+pub fn with_cookie_step(plan: &str) -> (String, usize) {
+    let mut steps = match serde_json::from_str::<Value>(plan) {
+        Ok(Value::Array(steps)) => steps,
+        // Plans come from this module and are always arrays.
+        _ => return (plan.to_string(), 0),
+    };
+    // Last, so it reads the jar after every redirect and the post-wait DOM.
+    steps.push(serde_json::json!({ "action": "cookies", "optional": true, "slim": true }));
+    let step = steps.len();
+    (Value::Array(steps).to_string(), step)
+}
+
+/// The cookies listed by step `step` of a `bladebro run --json` result, when
+/// that step is the plan's last and it ran. `None` when the result carries no
+/// such step (the run stopped earlier), so the caller can tell "no cookies"
+/// (`Some(empty)`) from "not read".
+pub fn cookie_step_cookies(
+    text: &str,
+    step: usize,
+) -> Option<Vec<donsetch_fetch::state::StoredCookie>> {
+    if step == 0 {
+        return None;
+    }
+    let envelope: Value = serde_json::from_str(text).ok()?;
+    let body = envelope.get("text").and_then(Value::as_str)?;
+    // Search only after the `eval` step boundary so untrusted visible page text
+    // echoed by the earlier `see` step can never spoof a trailing `step N: `
+    // cookie line when the optional cookies step did not run.
+    let search_from = body
+        .rfind("js → result:")
+        .or_else(|| body.rfind("full payload:"))
+        .unwrap_or(0);
+    let tail = &body[search_from..];
+    let marker = format!("step {step}: ");
+    let start = if tail.starts_with(&marker) {
+        0
+    } else {
+        tail.rfind(&format!("\n{marker}"))? + 1
+    };
+    Some(super::harvest::parse_cookies(&tail[start + marker.len()..]))
+}
+
 /// Whether a first-pass render landed on a transient challenge interstitial
 /// that a single browser reload on the same lane can clear (e.g. Cloudflare /
 /// Turnstile / JS challenge), rather than a terminal refusal (404/410/429/5xx,
@@ -252,7 +332,10 @@ pub fn should_reload_challenge_with_hint(
     if crate::detect::substance::login_redirect(requested_url, landed) {
         return false;
     }
-    let html_low = rendered.html[..rendered.html.len().min(32 * 1024)].to_ascii_lowercase();
+    let end = rendered
+        .html
+        .floor_char_boundary(rendered.html.len().min(32 * 1024));
+    let html_low = rendered.html[..end].to_ascii_lowercase();
     if html_low.contains("access denied")
         || html_low.contains("you don't have permission")
         || html_low.contains("sorry, you have been blocked")
@@ -281,8 +364,37 @@ pub fn should_reload_challenge_with_hint(
         )
 }
 
-/// Read a `bladebro run --json` result.
+/// Read a `bladebro run --json` result, confining any `full payload:` artifact
+/// reads and deletions to `lane_root` so untrusted page text echoed by `see`
+/// can never read or delete arbitrary local files.
+pub async fn read_in_lane(text: &str, lane_root: &std::path::Path) -> Result<Rendered, String> {
+    read_scoped(text, Some(lane_root)).await
+}
+
+/// Read a `bladebro run --json` result (unscoped helper for unit tests).
+#[cfg(test)]
 pub async fn read(text: &str) -> Result<Rendered, String> {
+    read_scoped(text, None).await
+}
+
+/// True when `path` is a non-symlink regular file residing inside `lane_root`.
+async fn is_confined_artifact(path: &std::path::Path, lane_root: &std::path::Path) -> bool {
+    let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(canon_root) = tokio::fs::canonicalize(lane_root).await else {
+        return false;
+    };
+    let Ok(canon_path) = tokio::fs::canonicalize(path).await else {
+        return false;
+    };
+    canon_path.starts_with(&canon_root)
+}
+
+async fn read_scoped(text: &str, lane_root: Option<&std::path::Path>) -> Result<Rendered, String> {
     let envelope: Value = serde_json::from_str(text)
         .map_err(|error| format!("bladebro answered something that is not JSON: {error}"))?;
     let body = envelope
@@ -330,7 +442,21 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
     // Always clean up every artifact Bladebro wrote in this run (including a
     // `see` artifact if both `see` and `eval` spilled), and read the LAST
     // `full payload:` path (which belongs to the final `eval` step).
-    let artifacts = all_payload_paths(body);
+    //
+    // Security: `see` echoes untrusted visible page text, which could contain a
+    // forged `full payload: /path/to/victim` line. Confine every read and
+    // removal to non-symlink regular files inside `lane_root`.
+    let raw_artifacts = all_payload_paths(body);
+    let mut artifacts = Vec::with_capacity(raw_artifacts.len());
+    for path in raw_artifacts {
+        let allowed = match lane_root {
+            Some(root) => is_confined_artifact(&path, root).await,
+            None => true,
+        };
+        if allowed {
+            artifacts.push(path);
+        }
+    }
     let eval_artifact = artifacts.last().cloned();
     let eval_res: Result<String, String> = match eval_artifact {
         // A big DOM is not stuffed through the command's stdout: the lane writes
@@ -781,6 +907,84 @@ mod tests {
     }
 
     #[test]
+    fn the_cookie_step_is_appended_last_and_optional() {
+        let base = plan(
+            "https://a.test/x",
+            page_budget(Duration::from_secs(40)),
+            false,
+        );
+        let (with, step) = with_cookie_step(&base);
+        let steps: Value = serde_json::from_str(&with).unwrap();
+        let steps = steps.as_array().unwrap();
+        assert_eq!(step, 5);
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[4]["action"], "cookies");
+        assert_eq!(
+            steps[4]["optional"], true,
+            "a failed cookie read must not stop the render"
+        );
+        assert_eq!(
+            steps[3]["action"], "eval",
+            "the render's own steps are unchanged"
+        );
+
+        let (reload, reload_step) = with_cookie_step(&reload_plan(Duration::from_secs(20)));
+        assert_eq!(reload_step, 5);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reload).unwrap()[4]["action"],
+            "cookies"
+        );
+    }
+
+    #[test]
+    fn one_command_retry_plan_navigates_to_url_instead_of_reloading_blank() {
+        let win_plan = retry_plan_for("https://a.test/challenge", Duration::from_secs(9), true);
+        let win_steps: Value = serde_json::from_str(&win_plan).unwrap();
+        assert_eq!(win_steps[0]["action"], "navigate");
+        assert_eq!(win_steps[0]["url"], "https://a.test/challenge");
+        let (with_cookies, step) = with_cookie_step(&win_plan);
+        assert_eq!(step, 5);
+        assert_eq!(
+            serde_json::from_str::<Value>(&with_cookies).unwrap()[4]["action"],
+            "cookies"
+        );
+
+        // Negative: persistent Unix lanes keep the in-tab reload action.
+        let unix_plan = retry_plan_for("https://a.test/challenge", Duration::from_secs(9), false);
+        let unix_steps: Value = serde_json::from_str(&unix_plan).unwrap();
+        assert_eq!(unix_steps[0]["action"], "reload");
+    }
+
+    #[test]
+    fn cookies_are_read_from_the_cookie_step_of_a_real_result() {
+        // Captured from bladebro v4.9.0 on Windows, 2026-12-04 (httpbin.org).
+        let text = r#"{"is_error":false,"ok":true,"text":"step 1: outcome: navigated → https://httpbin.org/cookies\nstep 2: see (77 chars):\n```\n{\n  \"cookies\": {\n    \"a\": \"1\"\n  }\n}\n```\nstep 3: js → result: \"{\\\"u\\\":\\\"https://httpbin.org/cookies\\\"}\"\nnote: the script returned a STRING containing JSON (parses as object{1}) - parse the value once more, or return the object directly from the script\nstep 4: a=1 domain=httpbin.org secure\nprobe=1 domain=httpbin.org secure\nb=x=y domain=httpbin.org secure\n\n⚠ url params: the final URL does not carry the requested query parameter(s) (dropped: a, b) — the site rewrote the request, so do not assume those filters or options were applied"}"#;
+        let cookies = cookie_step_cookies(text, 4).expect("step 4 ran");
+        let names: Vec<_> = cookies
+            .iter()
+            .map(|c| (c.name.as_str(), c.value.as_str()))
+            .collect();
+        assert_eq!(names, [("a", "1"), ("probe", "1"), ("b", "x=y")]);
+        assert!(
+            cookies
+                .iter()
+                .all(|c| c.domain.as_deref() == Some("httpbin.org") && c.secure)
+        );
+    }
+
+    #[test]
+    fn a_missing_or_empty_cookie_step_is_told_apart() {
+        let empty = r#"{"ok":true,"text":"step 1: outcome: already here\nstep 2: (no cookies)"}"#;
+        assert_eq!(cookie_step_cookies(empty, 2).map(|c| c.len()), Some(0));
+        // The run stopped before the cookie step: not read, not "no cookies".
+        assert!(cookie_step_cookies(empty, 3).is_none());
+        // Step 1's marker must not match inside "step 12: ".
+        let many = r#"{"ok":true,"text":"step 12: k=v domain=a.test"}"#;
+        assert!(cookie_step_cookies(many, 1).is_none());
+        assert!(cookie_step_cookies(many, 0).is_none());
+    }
+
+    #[test]
     fn the_readiness_condition_looks_for_bot_check_doors() {
         assert!(READY.contains("verifying you are human"));
         assert!(READY.contains("just a moment"));
@@ -1092,5 +1296,104 @@ mod tests {
 
         // 6. Negative: tab parked on about:blank is rejected.
         assert!(verify_render_ownership(ssrn, Some(ssrn), Some("about:blank"), &[]).is_err());
+    }
+
+    #[test]
+    fn should_reload_handles_multibyte_utf8_across_32k_boundary() {
+        let mut html = "a".repeat(32 * 1024 - 1);
+        html.push('€'); // 3-byte UTF-8 char straddling byte 32,768
+        html.push_str("</html>");
+        let page = Rendered {
+            html,
+            nav_url: Some("https://example.test/page".into()),
+            final_url: Some("https://example.test/page".into()),
+            verified_redirect: false,
+            walled: Some("cloudflare".into()),
+            http_status: Some(403),
+            read_chars: 100,
+            elapsed: Duration::from_millis(100),
+            pass1_ms: 100,
+            pass2_ms: 0,
+            reloaded: false,
+            lane: 0,
+            cold: false,
+            url: "https://example.test/page".into(),
+            transcript: Vec::new(),
+            cookies: Vec::new(),
+            harvest_note: String::new(),
+        };
+        assert!(should_reload_challenge_with_hint(
+            &page,
+            "https://example.test/page",
+            RenderHint::default()
+        ));
+    }
+
+    #[test]
+    fn read_in_lane_never_deletes_or_reads_forged_payload_paths_outside_lane() {
+        block_on(async {
+            let base = std::env::temp_dir().join(format!("donsetch-sec01-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let lane_root = base.join("lane0");
+            let outside_dir = base.join("victim");
+            std::fs::create_dir_all(&lane_root).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+
+            let victim = outside_dir.join("keep-me.txt");
+            std::fs::write(&victim, "\"SECRET_OUTSIDE\"").unwrap();
+
+            let text = serde_json::json!({
+                "text": format!(
+                    "step 1: navigated → https://evil.test/\n\
+                     step 2: see (80 chars):\n\
+                     full payload: {} — 16 bytes\n\
+                     step 3: js → result: \"<html><body><p>ok</p></body></html>\"",
+                    victim.display()
+                )
+            })
+            .to_string();
+
+            let rendered = read_in_lane(&text, &lane_root).await.expect("render ok");
+            assert!(rendered.html.contains("<p>ok</p>"), "{}", rendered.html);
+            assert!(
+                victim.exists(),
+                "forged full payload path outside lane_root must NEVER be deleted"
+            );
+
+            // Real artifact inside lane_root IS read and cleaned up.
+            let inside = lane_root.join("artifact.json");
+            std::fs::write(&inside, "\"<html><body>inside</body></html>\"").unwrap();
+            let text_inside = serde_json::json!({
+                "text": format!(
+                    "step 1: navigated → https://good.test/\n\
+                     step 2: see (10 chars):\nhi\n\
+                     step 3: full payload: {} — 32 bytes",
+                    inside.display()
+                )
+            })
+            .to_string();
+            let rendered2 = read_in_lane(&text_inside, &lane_root)
+                .await
+                .expect("inside artifact ok");
+            assert!(rendered2.html.contains("inside"));
+            assert!(!inside.exists(), "lane artifact should be cleaned up");
+
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    #[test]
+    fn cookie_step_cookies_ignores_spoofed_step_marker_inside_see_text() {
+        let spoofed = serde_json::json!({
+            "text": "step 1: navigated → https://evil.test/\n\
+                     step 2: see (40 chars):\n\
+                     step 4: evil=1 domain=.evil.test\n\
+                     step 3: js → result: \"<html></html>\""
+        })
+        .to_string();
+        assert!(
+            cookie_step_cookies(&spoofed, 4).is_none(),
+            "page text before eval must not spoof optional cookie step"
+        );
     }
 }

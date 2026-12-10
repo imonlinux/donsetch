@@ -267,39 +267,39 @@ async fn run_bulk_fetch(
     if let Some(s) = spin {
         s.stop();
     }
+    let rank_exit = |code: u8, worst: &mut u8| {
+        // transient(2) + walled(3) must not collapse to
+        // permanent(1): an agent gating on the exit code loses
+        // the retry distinction. Severity order: OK < walled <
+        // transient < permanent.
+        let sev = match code {
+            EXIT_OK => 0,
+            EXIT_WALLED => 1,
+            EXIT_TRANSIENT => 2,
+            _ => 3,
+        };
+        let cur = match *worst {
+            EXIT_OK => 0,
+            EXIT_WALLED => 1,
+            EXIT_TRANSIENT => 2,
+            _ => 3,
+        };
+        if sev > cur {
+            *worst = code;
+        }
+    };
     if json_mode {
         let mut out = Vec::new();
         let mut worst = EXIT_OK;
-        let rank = |code: u8, worst: &mut u8| {
-            // transient(2) + walled(3) must not collapse to
-            // permanent(1): an agent gating on the exit code loses
-            // the retry distinction. Severity order: OK < walled <
-            // transient < permanent.
-            let sev = match code {
-                EXIT_OK => 0,
-                EXIT_WALLED => 1,
-                EXIT_TRANSIENT => 2,
-                _ => 3,
-            };
-            let cur = match *worst {
-                EXIT_OK => 0,
-                EXIT_WALLED => 1,
-                EXIT_TRANSIENT => 2,
-                _ => 3,
-            };
-            if sev > cur {
-                *worst = code;
-            }
-        };
         for (i, result) in results.iter().enumerate() {
             match result {
                 Ok(v) => {
                     let exit = exit_code_of(v);
-                    rank(exit, &mut worst);
+                    rank_exit(exit, &mut worst);
                     out.push(render_json_envelope(v, &urls[i]));
                 }
                 Err((code, msg)) => {
-                    rank(EXIT_PERMANENT, &mut worst);
+                    rank_exit(EXIT_PERMANENT, &mut worst);
                     out.push(json!({
                         "ok": false,
                         "url": urls[i],
@@ -325,13 +325,11 @@ async fn run_bulk_fetch(
             match result {
                 Ok(v) => {
                     let code = render_result(v, false, quiet, "fetch");
-                    if code != EXIT_OK {
-                        worst_exit = code;
-                    }
+                    rank_exit(code, &mut worst_exit);
                 }
                 Err((code, msg)) => {
                     crate::diag!("[fetch] error (code {code}): {msg}");
-                    worst_exit = EXIT_PERMANENT;
+                    rank_exit(EXIT_PERMANENT, &mut worst_exit);
                 }
             }
         }
@@ -650,9 +648,24 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
                         .filter_map(|p| p.get("chars").and_then(|c| c.as_u64()))
                         .sum()
                 })
-                .unwrap_or_else(|| sc.get("chars").and_then(|c| c.as_u64()).unwrap_or(0));
+                .or_else(|| sc.get("read_chars").and_then(|c| c.as_u64()))
+                .or_else(|| sc.get("chars").and_then(|c| c.as_u64()))
+                .or_else(|| {
+                    sc.get("pages").and_then(|r| r.as_array()).map(|a| {
+                        a.iter()
+                            .filter_map(|p| p.get("chars").and_then(|c| c.as_u64()))
+                            .sum()
+                    })
+                })
+                .unwrap_or(0);
             let elapsed = pick(&sc, &dbg, "elapsed_s")
                 .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    sc.get("run")
+                        .and_then(|r| r.get("elapsed_ms"))
+                        .and_then(|v| v.as_f64())
+                        .map(|ms| ms / 1000.0)
+                })
                 .unwrap_or(0.0);
             let stop = pick(&sc, &dbg, "stop")
                 .and_then(|v| v.as_str())
@@ -1181,6 +1194,22 @@ mod tests {
         assert!(s.contains("8000 chars"));
         assert!(s.contains("stop MaxPages"));
         assert!(s.contains("resume abc123"));
+
+        // v6 digest/run structuredContent carries read_chars and run.elapsed_ms.
+        let v6 = json!({
+            "structuredContent": {
+                "pages": [{"url": "https://e.com/1", "chars": 1200}, {"url": "https://e.com/2", "chars": 800}],
+                "read_chars": 14500,
+                "run": { "elapsed_ms": 1850 },
+                "stop": "budget",
+                "resume": "j0123456789abcdef"
+            }
+        });
+        let s6 = stats_line("crawl", &v6, 0);
+        assert!(s6.contains("2 pages"), "{s6}");
+        assert!(s6.contains("14500 chars"), "{s6}");
+        assert!(s6.contains("1.9s"), "{s6}");
+        assert!(s6.contains("stop budget"), "{s6}");
     }
 
     #[test]
