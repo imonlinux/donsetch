@@ -264,6 +264,8 @@ pub struct Worker {
     pending: Option<Pending>,
     /// The document a fetch ended on, for the cache.
     captured: Option<Captured>,
+    /// [`crate::Request::replay_off`] of the running fetch.
+    pub(crate) replay_off: bool,
 }
 
 struct Pending {
@@ -338,6 +340,7 @@ impl Worker {
             cache,
             pending: None,
             captured: None,
+            replay_off: false,
         }
     }
 
@@ -633,6 +636,9 @@ impl Worker {
         attempts: &mut Vec<Attempt>,
         spent_state: bool,
     ) -> Option<Outcome> {
+        if self.replay_off {
+            return None;
+        }
         let doc_host = url::Url::parse(doc_url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
@@ -754,7 +760,7 @@ impl Worker {
             Ok(response) if (200..300).contains(&response.status) => {
                 let body_text = &response.body;
                 match contract.extract_payload(body_text, &request_url, doc_url, &contract_host) {
-                    Some(payload) => {
+                    Ok(payload) => {
                         attempts.push(Attempt {
                             identity: identity.name.to_string(),
                             transport: "replay".to_string(),
@@ -829,12 +835,8 @@ impl Worker {
                             bytes: None,
                         });
                     }
-                    None => {
-                        fail(
-                            attempts,
-                            response.status,
-                            break_note("the answer no longer has the mined shape".into()),
-                        );
+                    Err(reason) => {
+                        fail(attempts, response.status, break_note(reason));
                         self.state
                             .drop_contract(&contract_host, identity.name, &contract.shape);
                     }
@@ -1020,7 +1022,7 @@ impl Worker {
         }
         let ok = contract
             .extract_payload(&response.body, &request_url, doc_url, &contract_host)
-            .is_some();
+            .is_ok();
         ContractProof { ok, sent_cookie }
     }
 
@@ -1485,8 +1487,11 @@ impl Worker {
             revalidated: None,
         });
         if self.persist {
-            if let Some(origin) = self.state.origins.get_mut(host).map(Arc::make_mut) {
-                origin.route = mined_ok.then(|| "replay".to_string());
+            // With replays off, `Session::settle_replay_off` decides about the route.
+            if mined_ok || !self.replay_off {
+                if let Some(origin) = self.state.origins.get_mut(host).map(Arc::make_mut) {
+                    origin.route = mined_ok.then(|| "replay".to_string());
+                }
             }
             if let Some(mh) = mined_host.as_deref().filter(|mh| *mh != host) {
                 self.state.origin_mut(mh).route = Some("replay".to_string());
@@ -2019,10 +2024,15 @@ impl Worker {
         if let Some(entry) = captured.revalidated {
             // The 304 confirmed the copy its validators came from. It is the
             // answer to this read either way; it is stored only while that copy
-            // is still the stored one (a concurrent fetch may have replaced or
-            // removed it since).
+            // is still the stored one and its updated headers still permit
+            // storage (a 304 carrying `Cache-Control: no-store` or `Vary: *`
+            // evicts the cached entry per RFC 9111).
             if let Some(pending) = &self.pending {
-                self.cache.put_confirmed(&entry, &pending.entry);
+                if cache::is_storable(&entry.headers, now) {
+                    self.cache.put_confirmed(&entry, &pending.entry);
+                } else {
+                    self.cache.remove(&entry.key);
+                }
             }
             outcome.cache = Some("revalidated".into());
             return outcome;
@@ -2561,6 +2571,7 @@ impl Worker {
             || contract.selectors.is_some()
             || contract.allowed_origins.is_some();
         if !has_custom_predicates
+            && !self.replay_off
             && routed.as_deref() == Some("replay")
             && self.state.contract_any(&host, url).is_some()
         {

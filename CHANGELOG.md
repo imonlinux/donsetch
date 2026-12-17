@@ -1,5 +1,109 @@
 # Changelog
 
+## [5.7.15] - 2026-12-15
+
+### Added
+
+- **Configurable PDF page limit with truncated-read reporting (`#521` by `@Pikatchupi`):**
+  - Added `fetch.pdf_max_pages` (default `500`, valid range `1..=10000`) across `config.toml`, `DONSETCH_FETCH__PDF_MAX_PAGES`, `donsetch settings get/set`, and the Settings TUI Fetch tab (`src/config.rs`, `src/cli/settings/`, `src/pdf/`).
+  - When a PDF is capped at `pdf_max_pages`, `web_fetch` now reports `partial: true`, `partial_reason: "PDF page limit"`, `items_found`, and `items_total`, and returns `must_contain: UNVERIFIED` instead of a false `NO MATCH` for terms that may appear on unread pages.
+
+### Fixed
+
+- **Search cache & single-flight isolation (`#522` by `@Pikatchupi`, `src/search/mod.rs`, `src/search/byok/`, `src/mcp/server/search_tool.rs`):**
+  - Isolated local search cache and single-flight keys by the effective optional-source mask (`exa_mcp`, `keenable`, `parallel_mcp`, respecting explicit `lang`), preventing stale hits when optional sources change (`#522`).
+  - Added secret-free BYOK provider scope fingerprinting (`ByokSearcher::cache_scope(lang)`) to BYOK cache and single-flight keys so switching default providers, enabled providers, SearXNG URL, or plugins never serves stale results from a previous provider configuration.
+  - Fixed BYOK single-flight returning a leader-truncated slice to concurrent followers requesting a larger `max`, and released `cache` / `lane_cache` mutexes before JSON serialization and atomic disk writes.
+- **Search query parsing, exclusions, redirects, and error classification (`src/search/`):**
+  - Fixed non-Latin alphabetic scripts (Cyrillic, Arabic, Devanagari, Greek, etc.) producing zero query terms and mixed CJK+Latin queries (`"Rust入門"`) dropping Latin terms (`src/search/query.rs`).
+  - Fixed `-word` exclusions and hyphenated operators (`site:rust-lang.org`) being treated as required coverage anchors, tightened year matching to digit boundaries (`12026999` no longer matches `2026`), and aligned BYOK post-processing with word-boundary/quoted/Unicode exclusions and path-bearing `official_domains` (`src/search/coverage.rs`).
+  - Fixed redirect decoding for Yahoo `/RU=` (split before percent-decoding), Bing `/ck/a` (`u=a1...` base64url unwrap), Yahoo tracking stripping (earliest marker offset), and narrowed DuckDuckGo SERP URL matching so non-SERP pages like `duckduckgo.com/about` are not vetoed (`src/search/contract.rs`, `src/search/engines.rs`).
+  - Fixed ISO-8601 timestamp parsing in `iso_days_ago`, preserved `#`/`+` in authority tokens (e.g. `c#`, `c++`), lowercased `localStorage` in MDN intent matching, mapped transient 5xx responses from optional sources to retryable `http:<status>` instead of permanent `blocked:<status>`, and fixed RSS/Atom tag attributes and Bing News wrapper/429 handling (`src/search/authority.rs`, `intent.rs`, `exa_mcp.rs`, `keenable.rs`, `parallel_mcp.rs`, `cse.rs`, `news.rs`).
+- **PDF engine memory safety, OCR, tables, forms, and pagination (`src/pdf/`, `src/extract/mod.rs`):**
+  - Fixed a PDFium form teardown use-after-free where `FPDF_CloseDocument` ran before `FPDFDOC_ExitFormFillEnvironment` (`src/pdf/engine.rs`).
+  - Dropped the temp `File` handle before rename/remove in OCR model downloads to prevent Windows `ERROR_SHARING_VIOLATION` (`src/pdf/ocr.rs`), applied Pass-1 page rotations to Pass-2 150 DPI OCR renders (`src/pdf/mod.rs`), fixed borderless table row duplication (`src/pdf/tables.rs`), fixed `FormWidget::display_name()` stripping `[0]` array suffixes (`src/pdf/forms.rs`), and guaranteed forward progress in `paginate()` when `max_chars > 0` is smaller than a multibyte UTF-8 character (`src/extract/mod.rs`).
+- **Fetch engine, Tier-2 browser, and site adapters (`crates/fetch/`, `src/fetch/browser/`, `src/adapters/`):**
+  - Fixed a UTF-8 char-boundary panic on non-ASCII cookie names in `cookie_prefix_valid_parts` (`crates/fetch/src/state.rs`) and slot-index mismatches in replay contract URL templating when two URL components share a value (`crates/fetch/src/mine.rs`).
+  - Fixed `PageCache` double-counting initial `disk_bytes`, restricted eviction/size scans to `.page` files so in-flight `.tmp` writes are never evicted, and refreshed `last_modified`/`vary_cookie` (or evicted on `no-store` / `Vary: *`) on HTTP `304` responses (`crates/fetch/src/cache.rs`, `fetch.rs`).
+  - Line-anchored Tier-2 `see (<n> chars)` header parsing so page prose containing `"see ("` cannot zero `read_chars` (`src/fetch/browser/render.rs`), deferred cross-site ownership checks until CDP `nav_events` are collected (`src/fetch/browser/mod.rs`), exited CDP sensor immediately on dropped handles (`src/fetch/browser/cdp.rs`), and wrote private browser state files with `0600` permissions on Unix plus brief Windows rename retries (`src/fetch/browser/store.rs`).
+  - Fixed a slice-order panic in Reddit continue-thread parsing (`src/adapters/reddit_thread.rs`) and passed the actual page URL instead of hardcoded `stackoverflow.com` in the Stack Exchange adapter (`src/adapters/stackexchange.rs`).
+- **Crawl discovery, diffing, sitemaps, and digest (`src/crawl/`, `src/mcp/server/crawl_tool.rs`):**
+  - Fixed RSS 2.0 `<item><link>...</link></item>` URL extraction (previously empty under HTML5 void `<link>` parsing) and checked `locale_like` against real locale prefixes so `/go`, `/ai`, `/js`, `/ui`, and `/ci-cd` are no longer filtered as locales (`src/crawl/model/inventory.rs`).
+  - Fixed `locale_canonical` root fallback (`"/"`), sitemap tag boundaries / self-closing `<url/>` / namespaced `<sm:url>` / invalid `Crawl-delay` handling, per-page deduplication in digest boilerplate stripping (preventing self-stripping on 1-page crawls), `Plan::replace_failed` reserve checks, per-URL `lastmod` freshness, `diff` short-circuiting on empty or different-seed caches, `Crawl-delay` registration after seed redirects, `crawl_forget` on `www.` hosts, and `crawl_get` `content_complete` reporting (`src/crawl/`, `src/mcp/server/crawl_tool.rs`).
+- **MCP server, CLI, config, Hermes plugin, and npm installer (`src/mcp/`, `src/cli/`, `src/config.rs`, `hermes-plugin/`, `npm/install.js`):**
+  - Prevented Tier-2 rescue from returning `auth_gate` login pages as `ok: true` (`src/mcp/server/fetch_tool.rs`), emitted `"errorKind"` on walled/failed `web_screenshot` captures so the CLI exits `EXIT_WALLED` (`src/mcp/server/web_screenshot_tool.rs`), resolved `--port 0` from the bound listener port and echoed request `id` + triggered cancellation on HTTP MCP timeouts (`src/mcp/http.rs`), and shut down stdio MCP daemons cleanly on broken stdout instead of hard-exiting and leaking browsers (`src/mcp/stdio.rs`).
+  - Validated `browser.lanes` (`1..=4`) and restricted `mask_url_secret` `@` scanning to URL authority so paths like `https://example.com/@user` stay intact (`src/config.rs`), acquired `update.lock` before cleaning up previous updater files (`src/cli/update.rs`), cleared all persisted host state during full browser reset (`src/cli/browser.rs`, `src/cli/settings/tui.rs`), supported zero-indent PyYAML sequence lists and `Tab`/`W` toggling in `ConfirmConnectAll` (`src/cli/mcp_setup/`), guarded raw terminal restoration before alt-screen writes (`src/cli/settings/term.rs`), prevented symlink loops in `dir_size()` (`src/cli/status.rs`, `doctor.rs`), and set `agent: false` on HTTPS CONNECT proxy requests (`npm/install.js`).
+  - Fixed the native Hermes plugin `DonSeTchWebProvider` to parse `[meta] {...}` headers under default `mcp.text_only = true` (surfacing classified failures instead of `success: True` and stripping `[meta]` from returned content), synced `FALLBACK_SCHEMAS` with `src/spec.rs`, sent `notifications/cancelled` on RPC timeout, honored `deadline_ms` across all tools, and enabled multimodal blocks for `web_fetch`/`web_search` (`hermes-plugin/__init__.py`, `client.py`, `tests/hermes_plugin_test.py`).
+
+### Performance
+
+- **PDF, fetch, search, crawl, and Reddit hot paths:**
+  - Eliminated per-character font string allocations and repeated `.contains()` scans inside the global PDFium mutex (`src/pdf/engine.rs`).
+  - Rewrote `strip_noise` to scan `<` byte boundaries without full-document lowercasing, fused normalization passes in `verify()`, and cached static CSS selectors with `LazyLock` across fetch, search engines, instant answers, resolve, and Stack Exchange (`crates/fetch/src/contract.rs`, `hydrate.rs`, `src/search/`, `src/adapters/stackexchange.rs`).
+  - Optimized LTR ranking with zero-allocation host checks and stack-buffered 5-gram cosine scoring (`src/search/ltr.rs`), reduced `FrontierQueue` priority bumps from `O(Q)` heap rebuilds to `O(log Q)` lazy-deletion pushes (`src/crawl/frontier.rs`), and eliminated recursive deep `.cloned()` passes in Reddit JSON thread walking (`src/adapters/reddit_json.rs`).
+
+## [5.7.14] - 2026-12-14
+
+### Added
+
+- **Bounded binary updates for the native Hermes Agent plugin (`#520`, requested by `@itzpingcat`):**
+  - The plugin now ties binary updates to Hermes plugin updates by default (`sync_with_plugin: true`, `auto_update: false`), instead of running background daily auto-updates on its own.
+  - On first install, the plugin downloads the exact release tag matching `plugin.yaml`'s version (falling back to latest only if that tag is not yet published). When you update the Hermes plugin, it syncs the plugin-managed binary in `~/.hermes/.../bin` up to the plugin's release tag without downgrading newer binaries, touching externally managed (`npm`, Homebrew, `PATH`, `binary_path`, `DONSETCH_BINARY`) binaries, or disrupting a running daemon if a release tag is not yet published (`404`).
+  - Added `/donsetch auto-update [bounded|on|off]` and `/donsetch update sync` (`/donsetch sync`) commands, fingerprint-cached steady-state sync checks (zero subprocesses or network calls once aligned), and an offline unit/regression suite (`tests/hermes_plugin_test.py`, `just hermes-test`) wired into CI and `.githooks/pre-push` (now checking version parity across `Cargo.toml`, `npm/package.json`, and `hermes-plugin/plugin.yaml`).
+
+### Changed
+
+- **Embedded JS runtime upgraded to `deno_core` `0.414.0` / `v8` `158.1.0` (`#510`):** updated `RustAllocatorVtable<Meter>` in `crates/fetch/src/envelope.rs` (`max_allocation_size: None` so allocation refusals remain metered) and added Linux and macOS static PDFium symbol isolation (`isolate_linux_pdfium` using `rust-lld -r` + `rust-objcopy` and `isolate_macos_pdfium` using `ld -r -exported_symbols_list` in `build.rs`) so static PDFium and V8 158 never collide on Abseil/ICU global symbols.
+
+### Fixed
+
+- **Windows: `donsetch update` failed with "rename old: Access is denied" while an MCP server from before the previous update was still running (`src/cli/update.rs`, `#519` by `@Mart-Bogdan`).** That server runs from `donsetch.exe.bak`, which Windows refuses to delete or replace. The updater now renames the old backup to `donsetch.exe.old-<pid>-<number>` instead, does the same for the sibling DLLs, and deletes these files in a later update or rollback, once nothing runs from them. A failed swap now also puts the previous backup back, and update and rollback errors name the files involved.
+- **Windows: `donsetch rollback` no longer loses the roll-forward copy while a server runs from the backup (`src/cli/rollback.rs`, `#519` by `@Mart-Bogdan`).**
+- **Hermes plugin release installer & updater (`hermes-plugin/binary.py`, `client.py`, `__init__.py`):**
+  - Switched SHA-256 verification to fetch per-asset `<asset>.sha256` manifests (replacing `SHA256SUMS.txt`, which 404ed on DonSeTch GitHub Releases) and switched latest-release discovery to GitHub's rate-limit-free `releases.atom` feed (skipping prereleases) with API fallback.
+  - Added Windows `.old-<pid>-<nanos>` locked-file displacement and cleanup, Bladebro companion anti-downgrade protection, explicit `HTTPError.close()` cleanup, structured error returns on fallback install failures, and deferred daemon stop until right before file swap.
+- **Hermes YAML inline-list comment preservation (`src/cli/mcp_setup/harnesses.rs`):** `donsetch setup` now strips and preserves trailing `# comments` on inline YAML lists (`disabled_toolsets: [] # comment`) and `null`/`~` scalars instead of emitting invalid block-list YAML.
+- **CLI `--out` upfront validation (`src/cli/tool.rs`):** `donsetch screenshot <url> --out` (missing or flag-like path) now fails immediately before constructing the daemon or launching Chromium, and removed `Box::leak` in flag stripping.
+
+### Performance
+
+- Cached hot-path static CSS selectors with `LazyLock` across wall detection (`src/detect/walls.rs`), pagination discovery (`src/mcp/server/fetch_tool.rs`), Hacker News / fallback / feed extractors (`src/extract/hn.rs`, `fallback.rs`, `feed.rs`), and crawl link/feed discovery (`src/crawl/model/inventory.rs`), and collapsed element text whitespace in a single pass.
+
+## [5.7.13] - 2026-12-12
+
+### Fixed
+
+- **Amazon HTTP 200 shopping-gate interstitial (`crates/fetch/src/contract.rs`, `crates/fetch/src/classify.rs`):** added `"click the button below to continue shopping"` to `GATE_TEXT` (bounded to `<= HUMAN_ASK_TEXT_MAX` chars so long articles are unaffected) and classified matching failed-contract responses as `Class::WallIdentity` (`vendor: "amazon"`), preventing `Class::Content` from silencing `detect::walls` and allowing Tier 2 to automatically clear the gate and harvest cookies.
+- **DataDome / WAF HTTP 401 misclassification (`src/detect/walls.rs`):** `detect_with_headers` now checks `classify_wall` on `HTTP 401` before falling back to `Verdict::AuthWall`, and `browser_recovery` no longer unconditionally blocks `401`, so DataDome `401` challenges (such as `reuters.com`) report `DataDome` instead of `"authentication required"` and remain eligible for Tier-2 recovery.
+
+## [5.7.12] - 2026-12-12
+
+### Added
+
+- **Native Hermes Agent plugin (`hermes-plugin/` + `donsetch setup connect hermes`):**
+  - Installable directly from Hermes via `hermes plugins install dondai44423/donsetch/hermes-plugin` or from DonSeTch via `donsetch setup` / `donsetch setup connect hermes` with zero Python dependencies and zero API keys.
+  - Registers four collision-free native tools (`donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, `donsetch_screenshot`) under the `donsetch` toolset, reading live tool schemas dynamically from the warm persistent `donsetch mcp --supervised` daemon (cached by binary fingerprint so startup is instant and new DonSeTch parameters appear automatically), returning multimodal PNG screenshots directly to vision models, and also registering `donsetch` as a native Hermes `WebSearchProvider`.
+  - Auto-downloads the SHA-256 verified official release binary on first tool use when `donsetch` is not installed yet (`auto_install: true`), updates the binary automatically via a daily Hermes idle task (`auto_update: true`), and follows Hermes's native `hermes plugins update` / `auto-update` for plugin updates.
+  - Seeds one editable starter skill (`~/.hermes/skills/donsetch/SKILL.md`) once per profile that asks the user whether to set up a personal research workflow skill or remove the skill file permanently (reminding the model that tool definitions already document how to use every tool); once deleted, it stays removed forever unless restored via `/donsetch skill reset`.
+  - Exposes `/donsetch [status|test|update|builtin-web|browser|skill]` in-chat slash commands and `hermes donsetch ...` CLI commands.
+  - Upgraded `donsetch setup` TUI and CLI (`--keep-builtin-web`) to install the native plugin, migrate legacy `mcp_servers.donsetch` blocks with automatic backups, let the user toggle between replacing (default) or keeping Hermes's built-in `web` tools (`Tab` / `W` in the confirmation modal), and display a 4-step Crimson-Noir animated installation flow.
+- **`web_fetch` parameter `replay_contract` (`--replay-contract`, `#517`):** with `auto` (default), an API request saved for the URL (a replay contract) is replayed instead of loading the page, as before; with `off`, the page is loaded, and if it was read as content, the requests saved for the URL are removed. Good requests are removed too, including one shared by several URLs (`/tool/*`); later reads load those pages until a read saves the request again. The reply carries the outcome in `replay_contract`: `saved` (this read saved a request for the URL), `dropped` (the saved request was removed), `kept` (the page was not read, so the saved request stays) or `none`.
+
+### Changed
+
+- **Replies built from a replayed request are marked (`#517`):** they carry `transport: "replay"` and `replay_contract: "used"`, omit `content_complete`, and start with a note that the page was not loaded and that `replay_contract="off"` loads it; the CLI status line contains `fetch: replay`. A `must_contain` term that is not in the replayed data gives the verdict `unverified` instead of `no_match`, and a failure caused by the replayed data carries the same two fields and names `replay_contract="off"` in `next_action`. For a list, the heading is the page's title instead of `replay <host>`, or the host name if the request was saved by an earlier version or is shared by several URLs. The "differs vs donsetch read" line of `web_fetch` compares a replay only with earlier replays, and a loaded page only with earlier loads of that page; a page recorded by `web_crawl` counts as loaded even if the crawl replayed a saved request. `web_crawl` does not mark replayed pages, but their heading changes in the same way.
+- **Dependencies & build hygiene:** bumped `sha2` (`0.11.3`, `#508`), `getrandom` (`0.4.4`, `#509`), `psl` (`2.1.274`, `#511`), and `memchr` (`2.8.4`, `#512`); added `hermes-plugin/` to Docker build context (`Dockerfile`, `.dockerignore`) and `Justfile` release version sync; documented failing-test discipline in `AGENTS.md` (`#516`).
+
+### Fixed
+
+- **npm post-install banner hint (`npm/install.js`):** updated the stale `donsetch mcp` next-step line to `donsetch setup`.
+- **The fetch crate's test suite passes on Windows (`#513`):** Windows gives a socket accepted from a non-blocking listener the listener's non-blocking mode, so the test server (`crates/fetch/src/testkit.rs`) read before the request arrived, got `WouldBlock`, and dropped the connection unanswered, failing 20–30 tests at random per run; the accepted socket is now made blocking on Windows. Four identity-order tests in `crates/fetch/src/session_tests.rs` expected `chrome-local` as the first contact, which is `chrome-win` on Windows, and now ask `identity::first_contact()` instead; the refused-connection test allows 3 s instead of 2 s, since Windows takes about 2 s to report a refused connection. Linux is unchanged.
+- **Web pages that sanitize HTML with DOMPurify read as "page not found" at tier 1 (`#514`):** DOMPurify 3 reads `nodeName` and `nodeType` through getters it looks up on `Node.prototype`, and falls back to a getter that returns `null` when it finds none. The V8 host kept those as own properties of each node, so every node name read as `null` and `sanitize` threw `TypeError: String.prototype.toLowerCase called on null or undefined` while rendering. A React Router app whose error element shows "404" then rendered that, the page was classified `SoftNotFound`, and since that verdict is final, tier 2 never ran. `nodeType` and `nodeName` are now read-only getters on `Node.prototype`, as in Chrome, and `ownerDocument`, `parentNode` and `childNodes` are prototype getters too, so DOMPurify also keeps nodes whose parent it checks (`crates/fetch/src/engine_host.js`). Two content-lane tests reproduce it with DOMPurify's own `lookupGetter` and its sanitize walk (`crates/fetch/src/content_tests.rs`).
+- **A navigation menu is no longer saved and replayed as the page (`#515`):** when the request for a page's menu succeeded but the page's content was not rendered (its request failed or its script threw), the menu request could be saved as the page's replay contract. Later reads then returned the menu as the page, or failed with `content.incomplete`, even after the content request succeeded again.
+  - A list is now refused on replay when the page being read is one of its entries: the same field links to that page in at least one item and in no more than half of them. A field that links to the page in more than half of the items (their section or publisher) does not count, and a contract with a `{{n}}` placeholder filled from the page's URL is not checked. The contract is dropped and the same call loads the page, so a menu contract saved by an earlier version is dropped on its next replay if the menu links to that page (`crates/fetch/src/mine.rs`, `crates/fetch/src/fetch.rs`).
+  - The same check runs before a contract is saved. The rule that a saved list must make up at least a quarter of the page's text now applies to pages of every size, not only those of 400 characters or more, and measures only text outside `nav`, `header`, `footer`, `aside`, `dialog` and the matching ARIA roles.
+  - The `replay <host>` heading that donsetch adds above replayed items no longer counts as page content when the reply is classified (`src/detect/substance.rs`).
+
 ## [5.7.11] - 2026-12-11
 
 ### Security

@@ -12,10 +12,25 @@ use crate::crawl::frontier;
 use crate::crawl::sitemap::{self, Robots, SitemapEntry};
 use crate::crawl::{FetchedPage, PageFetcher, SeedFailure};
 use crate::detect::walls::Verdict;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use url::Url;
+
+/// Collect an element's visible text with whitespace collapsed in a single pass
+/// (avoids allocating an intermediate `String` + `Vec<&str>` per anchor link).
+fn collapse_el_text(el: ElementRef<'_>) -> String {
+    let mut out = String::new();
+    for chunk in el.text() {
+        for word in chunk.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
+}
 
 /// A map's inventory reads: robots (preflight, not counted here), llms.txt,
 /// the sitemap, one child, the page list or the seed fallback.
@@ -535,27 +550,26 @@ impl<'a> Collector<'a> {
         // Scraper's Html/Selector are not Send: extract every href inside a
         // synchronous block and drop the document before the feed await.
         let (links, feed_href) = {
+            static A_HREF_SEL: std::sync::LazyLock<Selector> =
+                std::sync::LazyLock::new(|| Selector::parse("a[href]").expect("static selector"));
+            static FEED_LINK_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+                Selector::parse(
+                    "link[type=\"application/rss+xml\"], link[type=\"application/atom+xml\"]",
+                )
+                .expect("static selector")
+            });
             let doc = Html::parse_document(&html);
             let mut links = Vec::new();
-            if let Ok(selector) = Selector::parse("a[href]") {
-                for el in doc.select(&selector) {
-                    if let Some(href) = el.value().attr("href") {
-                        let text = el.text().collect::<String>();
-                        let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                        links.push((href.to_string(), label));
-                    }
+            for el in doc.select(&A_HREF_SEL) {
+                if let Some(href) = el.value().attr("href") {
+                    links.push((href.to_string(), collapse_el_text(el)));
                 }
             }
-            let feed_href = Selector::parse(
-                "link[type=\"application/rss+xml\"], link[type=\"application/atom+xml\"]",
-            )
-            .ok()
-            .and_then(|selector| {
-                doc.select(&selector)
-                    .next()
-                    .and_then(|e| e.value().attr("href"))
-                    .map(str::to_string)
-            });
+            let feed_href = doc
+                .select(&FEED_LINK_SEL)
+                .next()
+                .and_then(|e| e.value().attr("href"))
+                .map(str::to_string);
             (links, feed_href)
         };
         for (href, label) in links {
@@ -630,15 +644,14 @@ impl<'a> Collector<'a> {
             let html = text_of(&page);
             let base = Url::parse(&page.url).unwrap_or_else(|_| self.opts.seed.clone());
             let links = {
+                static A_HREF_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+                    Selector::parse("a[href]").expect("static selector")
+                });
                 let doc = Html::parse_document(&html);
                 let mut links = Vec::new();
-                if let Ok(selector) = Selector::parse("a[href]") {
-                    for el in doc.select(&selector) {
-                        if let Some(href) = el.value().attr("href") {
-                            let text = el.text().collect::<String>();
-                            let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                            links.push((href.to_string(), label));
-                        }
+                for el in doc.select(&A_HREF_SEL) {
+                    if let Some(href) = el.value().attr("href") {
+                        links.push((href.to_string(), collapse_el_text(el)));
                     }
                 }
                 links
@@ -650,20 +663,20 @@ impl<'a> Collector<'a> {
     }
 
     fn feed(&mut self, page: &FetchedPage, base: &Url) {
+        static ATOM_LINK_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+            Selector::parse("entry link[href], item link[href]").expect("static selector")
+        });
         let text = text_of(page);
+        // RSS 2.0 `<link>https://...</link>` is parsed as an empty void element
+        // by HTML5 parsers (`scraper::Html`), so extract `<item><link>...</link></item>`
+        // directly from XML before scanning Atom `<link href="...">` elements.
+        for link in rss_item_links(&text) {
+            self.add(&link, None, None, "feed", base);
+        }
         let doc = Html::parse_document(&text);
-        let Ok(selector) = Selector::parse("item link, entry link") else {
-            return;
-        };
-        for el in doc.select(&selector) {
+        for el in doc.select(&ATOM_LINK_SEL) {
             if let Some(href) = el.value().attr("href") {
                 self.add(href, None, None, "feed", base);
-            } else {
-                let text = el.text().collect::<String>();
-                let link = text.trim();
-                if link.starts_with("http") {
-                    self.add(link, None, None, "feed", base);
-                }
             }
         }
     }
@@ -848,13 +861,54 @@ fn same_host(a: &Url, b: &Url) -> bool {
     }
 }
 
+fn rss_item_links(xml: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut rest = xml;
+    while let Some((_, after)) = rest.split_once("<item") {
+        let next = after.as_bytes().first().copied();
+        if !matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            rest = after;
+            continue;
+        }
+        let Some((_, after_gt)) = after.split_once('>') else {
+            break;
+        };
+        let (block, tail) = after_gt.split_once("</item>").unwrap_or((after_gt, ""));
+        let mut inner = block;
+        while let Some((_, after_link)) = inner.split_once("<link") {
+            let lnext = after_link.as_bytes().first().copied();
+            if !matches!(lnext, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+                inner = after_link;
+                continue;
+            }
+            let Some((attrs, body)) = after_link.split_once('>') else {
+                break;
+            };
+            if attrs.trim_end().ends_with('/') {
+                inner = body;
+                continue;
+            }
+            if let Some((raw, _)) = body.split_once("</link>") {
+                let cleaned = raw
+                    .trim()
+                    .trim_start_matches("<![CDATA[")
+                    .trim_end_matches("]]>")
+                    .trim()
+                    .replace("&amp;", "&");
+                if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+                    links.push(cleaned);
+                }
+            }
+            break;
+        }
+        rest = tail;
+    }
+    links
+}
+
 fn locale_like(seg: &str) -> bool {
-    let b = seg.as_bytes();
-    (b.len() == 2 && b.iter().all(u8::is_ascii_alphabetic))
-        || (b.len() == 5
-            && b[..2].iter().all(u8::is_ascii_alphabetic)
-            && b[2] == b'-'
-            && b[3..].iter().all(u8::is_ascii_alphanumeric))
+    let lower = seg.to_ascii_lowercase();
+    crate::crawl::frontier::LOCALE_PREFIXES.contains(&lower.as_str())
 }
 
 fn child_locale_ok(loc: &str, seed_locale: Option<&str>) -> bool {
@@ -980,5 +1034,39 @@ fn collect_paths(value: &serde_json::Value, out: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rss_item_links_extracts_rss2_and_cdata_links() {
+        let xml = r#"<?xml version="1.0"?>
+            <rss version="2.0"><channel>
+              <item><title>A</title><link>https://example.com/a?x=1&amp;y=2</link></item>
+              <item><title>B</title><link><![CDATA[https://example.com/b]]></link></item>
+            </channel></rss>"#;
+        assert_eq!(
+            rss_item_links(xml),
+            vec![
+                "https://example.com/a?x=1&y=2".to_string(),
+                "https://example.com/b".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn locale_like_only_matches_known_locale_prefixes() {
+        assert!(locale_like("en"));
+        assert!(locale_like("en-US"));
+        assert!(locale_like("pt-BR"));
+        // Technical 2-letter / hyphenated paths must never be mistaken for locales.
+        assert!(!locale_like("go"));
+        assert!(!locale_like("ai"));
+        assert!(!locale_like("js"));
+        assert!(!locale_like("ui"));
+        assert!(!locale_like("ci-cd"));
     }
 }
