@@ -9,7 +9,7 @@ npm install -g donsetch
 donsetch setup
 ```
 
-The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch setup` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries), verifies its SHA256, and opens the interactive agent setup UI. The tools run in the Rust binary. Pi prepares the same bundle at session start.
+The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch setup` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries), [verifies it against the package pin](../SECURITY.md#verify-a-release), and opens the interactive agent setup UI. The tools run in the Rust binary. Pi prepares the same bundle at session start.
 
 The binary normally lives inside the package. If a system-wide package is read-only, it uses a versioned directory under your user cache instead (`donsetch/npm/<version>/<platform>`). `DONSETCH_CACHE_DIR` relocates that cache; `DONSETCH_BINARY` selects an existing executable for both CLI and Pi. No sudo is needed for the first-run download.
 
@@ -81,6 +81,18 @@ Safety guarantees across every harness:
 | `donsetch setup test [--json]` | Run a live JSON-RPC `initialize` + `tools/list` handshake self-test |
 
 The same interactive wizard is also available inside `donsetch settings` → **Server** → **Connect AI Agents** (`donsetch settings server`).
+
+### Help your agent choose DonSeTch
+
+Connecting the server makes the tools available. To give them priority, put this in the instructions your client reads, such as `AGENTS.md`, `CLAUDE.md` or `GEMINI.md`.
+
+> Prefer DonSeTch MCP for public web research. It returns source passages and links I can check.
+> - Search with `web_search`. Use `query_variants` for alternatives and `read=1` to include evidence from the first page when snippets are thin.
+> - Pass up to 12 URLs or result handles together to `web_fetch`. Use the original Reddit URL for structured threads. For long pages, use `focus`, check a phrase with `must_contain`, or start with `toc` and read a `section`.
+> - For one site, use `web_crawl` to map, plan or read multiple pages. Use `web_screenshot` when the layout matters.
+> - Keep the first `[meta]` line. Follow `next_action` on failure. Continue a cut-off read with `offset=next_offset` and the same view. Use `deadline_ms` on fetch and search instead of killing the command.
+
+Restart the session after upgrading. Check the version in the MCP initialize response if it differs from `donsetch --version`. Remove old `tier` examples from saved prompts. Fetch uses `tier2="auto"` by default. Only the Hermes plugin manages the client's built-in web tools.
 
 ### Manual setup (any MCP client)
 
@@ -160,9 +172,21 @@ Browser-origin requests are restricted. `DONSETCH_HTTP_CORS` enables CORS mode a
 
 Fetch, search, and crawl work with no browser installed. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
 
-Fetch's tier 2 is bundled automatically: every release archive, npm install, and Docker image ships the native [Bladebro](https://github.com/dondai44423/bladebro) companion beside `donsetch` (and `donsetch update` keeps it synced across upgrades without downgrading a newer installed copy; if missing after a source build or older self-update, it auto-downloads with SHA-256 verification on first tier-2 need, or on demand via `donsetch browser install`). Point `[browser] bladebro_path` to override it, set `DONSETCH_NO_AUTO_BLADEBRO=1` to skip auto-downloads, or run `donsetch browser off` to keep the local engine as the whole system.
+Release archives include native [Bladebro](https://github.com/dondai44423/bladebro). Updates replace the bundled copy. Set `[browser] bladebro_path` to use a separately managed build. If the companion is missing, `donsetch browser install` installs the pinned build. Set `DONSETCH_AUTO_BLADEBRO=1` to allow that download on first use. `DONSETCH_NO_AUTO_BLADEBRO=1` takes precedence. Use `donsetch browser off` to keep all reads in the local engine.
 
 Manage tier-2 lanes, Bladebro updates, and learned per-host state (cookies, replay contracts, cached renders) interactively via **`donsetch browser manage`** (or **`donsetch settings browser`**). From scripts, use `donsetch browser reset [host]` with `--contracts` (clear stale replay contracts only), `--keep-cookies` (reset host renders/contracts while keeping cookies), or `--yes` (full reset without an interactive TTY prompt).
+
+Stop and full reset require idle browser lanes. If a read is active, let it finish and retry. A failed stop leaves profiles in place.
+
+### Chrome startup flags for browser reads
+
+DonSeTch passes `BLADE_CHROME_FLAGS` to Bladebro for browser warmup, fetch and crawl. Set it in the process that starts DonSeTch, then restart MCP. Screenshots use a separate browser.
+
+Use `--flag` or `--flag=value`. Single or double quotes group values with spaces. Backslashes are literal. DonSeTch rejects malformed input, positional arguments and switches that take over its proxy, DNS, profile, debugging or locale settings. Use `--lang` for the page language.
+
+If your launcher already isolates Chrome inside a macOS Seatbelt sandbox and requires `--no-sandbox`, it can pass that switch through this variable. It disables Chrome’s own sandbox. DonSeTch never adds it automatically. Test the launcher with `donsetch browser warm` or **Warm Browser Lane** in `donsetch settings browser`.
+
+### Screenshot browser
 
 DonSeTch checks normal install locations, Playwright browser caches, and `PATH`. It does not download a browser. To choose one:
 
@@ -173,14 +197,14 @@ chromium_path = "/path/to/chrome"
 
 The environment equivalent is `DONSETCH_BROWSER__CHROMIUM_PATH`. Legacy `DONGHOST_CHROME` is still supported. A custom Playwright cache can be named with `browser.playwright_path` or `PLAYWRIGHT_BROWSERS_PATH`.
 
-On hosts that cannot install Chrome locally (such as a NAS or slim container), point screenshots at an external Chromium DevTools Protocol endpoint instead:
+An external Chromium instance can provide screenshots if it shares DonSeTch’s loopback network, supports isolated contexts with per-context proxy settings, and can reach the local proxy. For containers, share the network namespace. Keep DevTools private and launch external Chrome with `--disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp`.
 
 ```toml
 [browser]
-cdp_url = "http://192.168.1.50:9222" # or ws://.../devtools/browser/...
+cdp_url = "http://127.0.0.1:9222" # or ws://.../devtools/browser/...
 ```
 
-The environment equivalent is `DONSETCH_BROWSER__CDP_URL`. Each capture creates an isolated incognito browser context, enforces the same SSRF and URL rules on requests, and disposes only its own target and context when finished.
+The environment equivalent is `DONSETCH_BROWSER__CDP_URL`. Each capture requires a new isolated context. A one-time test confirms the browser uses the local proxy before loading the requested site. Closing the capture disposes its own target and context.
 
 Screenshots use a throwaway profile with no signed-in cookies. `donsetch doctor` includes a browser launch check.
 
@@ -206,10 +230,9 @@ dns_cache_ttl_secs = 30
 max_daily = 20
 ```
 
-`fetch.pdf_max_pages` bounds the number of pages read per PDF
-(default 500, valid range 1..=10000). If the document exceeds the limit,
-the result is marked partial; missing probe terms are unverified rather
-than confirmed absent. OCR has its own independent page limit.
+PDF extraction accepts up to `fetch.pdf_max_mb` MiB per file (default 100, range 1–4096). Download limits still apply. Each worker has a five-minute deadline and a 3 GiB memory budget. On macOS the worker checks peak resident memory every 20 ms and after parsing, so brief overshoots are possible.
+
+`fetch.pdf_max_pages` limits pages per document (default 500, range 1–10000). `fetch.ocr_max_pages` separately limits pages sent to OCR (default 25, range 1–500). OCR uses up to four threads by default. Configure `fetch.ocr_threads` and `fetch.ocr_idle_secs` in the Fetch tab. See [PDF results](tools.md#fetch) for partial reads and errors.
 
 Later layers win:
 
@@ -248,7 +271,7 @@ docker run -d -p 127.0.0.1:8765:8765 \
   ghcr.io/dondai44423/donsetch:latest
 ```
 
-To build locally from a checkout instead:
+For a standalone Docker installation on a build machine, use the commands below. For repository work, follow the [development workflow](../CONTRIBUTING.md#development-workflow).
 
 ```bash
 docker build -t donsetch-mcp .
@@ -260,11 +283,13 @@ docker run -i --rm donsetch-mcp donsetch mcp --supervised
 docker compose --profile http up -d donsetch-http
 ```
 
-The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persists the cache in a volume, and gives in-flight work a 45-second shutdown grace period. The image runs as a non-root user, includes a transport-aware healthcheck (`DONSETCH_TRANSPORT=http` probes the local HTTP port), and accepts `DONSETCH_SEARCH__SEARXNG_URL` (for an existing SearXNG/Degoog container) and `DONSETCH_BROWSER__CDP_URL` (for an external Chromium CDP container). Set the `INSTALL_CHROME=true` build argument if screenshots need Chrome inside the container.
+The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persists the cache in a volume, and gives in-flight work a 45-second shutdown grace period. The image runs as a non-root user, includes a transport-aware healthcheck (`DONSETCH_TRANSPORT=http` probes the local HTTP port), and accepts `DONSETCH_SEARCH__SEARXNG_URL` (for an existing SearXNG/Degoog container) and `DONSETCH_BROWSER__CDP_URL` (for a Chromium container sharing its network namespace). Set the `INSTALL_CHROME=true` build argument if screenshots need Chrome inside the container.
 
 ## Build from source
 
-Use Rust 1.98+ (the repo pins its toolchain), Go 1.22+, NASM, CMake, and Clang/libclang.
+**Working on the repository?** Start with the [development workflow](../CONTRIBUTING.md#development-workflow). In a server-backed checkout, run `just bin` and `just on target/fast/donsetch --version`. The release commands below are for a standalone installation on a machine that permits local builds.
+
+Use the Rust toolchain in `rust-toolchain.toml`, Go 1.26.12 or newer, NASM, CMake and Clang/libclang. CI and the source Dockerfile pin Go 1.27.5.
 
 | Tool | Debian/Ubuntu | macOS | Windows |
 |---|---|---|---|
@@ -283,8 +308,6 @@ cargo build --release --features ocr,http
 Default Cargo features are empty: fetch, search, crawl, PDF, and the screenshot command. `ocr` adds ONNX and `http` adds HTTP MCP transport. OCR downloads its model, about 37 MB, on first use. Search downloads nothing.
 
 The first build compiles BoringSSL and downloads a prebuilt V8 archive. `RUSTY_V8_ARCHIVE` can point to a local archive for an offline build. Linux PDFium archives require CREL-capable linking; `build.rs` uses the Rust toolchain's `rust-lld` or a system LLD ≥ 20. Do not force an older linker.
-
-For development, use the [contributor build ladder](../CONTRIBUTING.md#development-workflow), not repeated release builds.
 
 ## Troubleshooting
 

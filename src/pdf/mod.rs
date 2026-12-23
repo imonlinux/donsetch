@@ -19,15 +19,19 @@ pub mod reading;
 pub mod rotate;
 pub mod sys;
 pub mod tables;
+pub mod worker;
 
 use crate::extract::blocks::Block;
 use crate::extract::metadata::Meta;
 
 pub use engine::{LoadError, OutlineItem};
 
-/// Hard input ceiling (server-side fetched PDFs can be huge).
+/// Maximum PDF bytes admitted to the worker and parser.
+fn input_limit() -> u64 {
+    (crate::config::cfg().fetch.pdf_max_mb as u64) << 20
+}
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum PdfFailure {
     Encrypted,
     Corrupt(String),
@@ -40,13 +44,7 @@ impl std::fmt::Display for PdfFailure {
         match self {
             PdfFailure::Encrypted => write!(f, "pdf: encrypted document (password required)"),
             PdfFailure::Corrupt(msg) => write!(f, "pdf: {msg}"),
-            PdfFailure::TooLarge(n) => {
-                write!(
-                    f,
-                    "pdf: document exceeds size limit ({} MB)",
-                    n / 1024 / 1024
-                )
-            }
+            PdfFailure::TooLarge(n) => write!(f, "pdf: document exceeds size limit ({n} bytes)"),
             PdfFailure::NotPdf => write!(f, "pdf: bytes do not look like a PDF"),
         }
     }
@@ -56,11 +54,16 @@ impl std::error::Error for PdfFailure {}
 
 /// What a fully-parsed PDF yields: blocks + trust metadata.
 #[allow(dead_code)] // outline/page_count/lang/images/fonts wire into MCP meta
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ParsedPdf {
     pub blocks: Vec<Block>,
     pub meta: Meta,
     pub outline: Vec<OutlineItem>,
     pub page_count: usize,
+    /// Pages attempted before the configured page cap.
+    pub pages_attempted: usize,
+    /// Loaded pages whose scan or broken text layer still needs OCR.
+    pub unread_pages: usize,
     /// Agent-visible notes (scanned pages, unsupported lanes...).
     pub notes: Vec<String>,
     /// Language code ("en", "ja", ...), best-effort.
@@ -77,7 +80,7 @@ pub struct ParsedPdf {
 }
 
 /// One page's extraction outcome, surfaced to the agent.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PageMeta {
     /// 0-based page index.
     pub page: usize,
@@ -118,10 +121,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedPdf, PdfFailure> {
 
 /// `parse` with the per-document page cap chosen by the caller.
 pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, PdfFailure> {
-    // [fetch] pdf_max_mb (legacy DONSETCH_PDF_MAX_MB); validation
-    // enforces 1..=4096 at load, so this is always >= 1 MB.
-    let limit = crate::config::cfg().fetch.pdf_max_mb * 1024 * 1024;
-    if bytes.len() > limit {
+    if bytes.len() as u64 > input_limit() {
         return Err(PdfFailure::TooLarge(bytes.len()));
     }
 
@@ -195,6 +195,11 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         pages.push(pl);
     }) {
         Ok((r, _)) => (r, ()),
+        Err(LoadError::Limit) => {
+            return Err(PdfFailure::Corrupt(
+                "document resource limit reached".into(),
+            ));
+        }
         Err(LoadError::Encrypted) => return Err(PdfFailure::Encrypted),
         Err(LoadError::NotPdf) => return Err(PdfFailure::NotPdf),
         Err(LoadError::Corrupt(code)) => {
@@ -291,6 +296,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             needs_ocr.push(p.index);
         }
     }
+    let ocr_candidates = needs_ocr.len();
     let mut ocr_pages = 0usize;
     let mut ocr_conf_sum = 0f32;
     let mut ocr_conf_pages = 0usize;
@@ -316,6 +322,9 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                 for pi in &needs_ocr {
                     let pixels = match engine::rasterize_page_at(bytes, *pi, 150.0) {
                         Ok(pixels) => pixels,
+                        Err(LoadError::Limit) => {
+                            return Err(PdfFailure::Corrupt("document pixel limit reached".into()));
+                        }
                         Err(e) => {
                             if crate::config::cfg().debug.pdf {
                                 crate::diag!("[ocr] rasterize failed: {e:?}");
@@ -418,7 +427,12 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
     }
 
     let mut notes: Vec<String> = Vec::new();
-    if raw.pages_read < raw.page_count {
+    if raw.pages_read < raw.page_count && pages.len() < raw.pages_read {
+        notes.push(format!(
+            "document has {} pages; only the first {} were attempted (per-document page cap)",
+            raw.page_count, raw.pages_read
+        ));
+    } else if raw.pages_read < raw.page_count {
         notes.push(format!(
             "document has {} pages; the first {} were read (per-document page cap)",
             raw.page_count, raw.pages_read
@@ -434,10 +448,17 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             "{ocr_pages} page(s) were OCR'd (no usable text layer); mean recognition confidence {:.0}% : read numbers and proper nouns with care",
             mean * 100.0
         ));
-    } else if ocr_failed && !needs_ocr.is_empty() {
+    }
+    if ocr_failed {
         notes.push(format!(
-            "{} page(s) have no usable text layer and OCR was unavailable/failed (download issue); content there is missing",
-            needs_ocr.len()
+            "{} page(s) have no usable text layer and OCR was unavailable or failed",
+            ocr_candidates - ocr_pages
+        ));
+    }
+    if pages.len() < raw.pages_read {
+        notes.push(format!(
+            "{} PDF page(s) failed to load",
+            raw.pages_read - pages.len()
         ));
     }
 
@@ -624,6 +645,8 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         meta,
         outline: raw.outline,
         page_count: raw.page_count,
+        pages_attempted: raw.pages_read,
+        unread_pages: ocr_candidates - ocr_pages,
         notes,
         lang: lang_info.code.clone(),
         lang_info,

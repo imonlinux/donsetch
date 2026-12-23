@@ -1,5 +1,64 @@
 # Changelog
 
+## [5.8.1] - 2026-12-23
+
+### Fixed
+
+- Browser reads and warmup preserve caller-supplied Chrome startup flags, including the switch required by some macOS Seatbelt launchers (#533). DonSeTch keeps its network and profile settings in control.
+- Switching languages in one MCP session starts a browser with the requested locale. Cached renders and freshness checks stay separate by language.
+- Browser stop and reset respect active reads. A failed shutdown leaves the profiles intact and reports the error.
+
+### Tests
+
+- macOS and Windows now run the browser lane and snapshot tests. All five nightly fuzz targets use the same HTTP and TLS libraries as the release.
+
+## [5.8.0] - 2026-12-23
+
+### Fixed
+
+- PDF reads work again on macOS. The worker monitors peak resident memory without setting the data limit that stopped it at startup (#532).
+- An oversized PDF returns `content.oversize` for that URL. Other files in the batch still return their results. A child process closing its input early no longer kills a Unix tool command.
+- Encrypted, corrupt and mislabeled PDFs return `content.extract`. Pages that fail to load and scans left unread by OCR mark the result partial, so missing phrases stay unverified.
+
+### Releases
+
+- Each of the five release binaries must extract a known sentence from a PDF before packaging.
+- Updated Rust and Go dependencies. If npm rejects automatic publishing, maintainers can publish the signed package from the same build.
+
+## [5.7.17] - 2026-12-22
+
+### Security
+
+- Screenshots use isolated browser sessions. External browsers must share DonSeTch’s loopback network.
+- Browser requests check the destination at connection time. Redirects stop if they would change the configured proxy.
+- Page scripts can no longer read HttpOnly cookies. Concurrent downloads share one byte limit.
+- Saved cookies and credentials are accessible only to the file owner on Unix.
+- PDF extraction runs in separate processes that stop when a request is cancelled.
+- MCP limits concurrent work. The HTTP server checks authentication before reading request bodies.
+- Releases include signed tags, build attestations and a software inventory. The installer checks downloads and cached files against hashes in the npm package and preserves macOS quarantine flags. [Verify a release](https://github.com/dondai44423/donsetch/blob/master/SECURITY.md#verify-a-release).
+
+### Fixed
+
+- Search plugins that exceed the output limit no longer leave a shell pipeline holding the error stream open.
+
+### Installation
+
+- Release packages include Bladebro 4.9.1. For source builds, run `donsetch browser install` or set `DONSETCH_AUTO_BLADEBRO=1` to install it on first use.
+- Update npm installations through the package manager.
+
+## [5.7.16] - 2026-12-19
+
+### Fixed
+
+- Fetch and search explain how to replace misplaced or obsolete options. A cut-off page suggests the exact offset to continue reading or a smaller view. The [setup guide](https://github.com/dondai44423/donsetch/blob/v5.7.16/docs/setup.md#help-your-agent-choose-donsetch) includes instructions for agents that default to built-in tools (#524).
+- Fetch explains why it refuses HTTP Basic Auth and leaves credentials out of rejected URL results, batch headings and fetch traces. Use a separate authenticated browser for protected pages (#530).
+- The npm installer waits for TLS verification before using an HTTPS proxy tunnel. This avoids an unnecessary retry on the first download.
+
+### Development
+
+- Builds and tests can run on a configured server. Scoped tests compile fewer modules, and CI reuses unchanged native dependencies. Issue forms ask for the running version and redacted examples.
+- Updated serde to 1.0.230 (#525), Tokio to 1.54.2 (#526), Brotli to 9.1.5 (#527), psl to 2.1.279 (#528) and rcgen to 0.14.12 (#529).
+
 ## [5.7.15] - 2026-12-15
 
 ### Added

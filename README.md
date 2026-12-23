@@ -12,6 +12,7 @@
 <p align="center">
   <a href="https://github.com/dondai44423/donsetch/releases"><img src="https://img.shields.io/github/v/release/dondai44423/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=release" alt="Latest release"></a>
   <a href="https://github.com/dondai44423/donsetch/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dondai44423/donsetch/ci.yml?branch=master&amp;style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=build" alt="CI status"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/dondai44423/donsetch"><img src="https://img.shields.io/ossf-scorecard/github.com/dondai44423/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=OpenSSF" alt="OpenSSF Scorecard"></a>
   <a href="https://www.npmjs.com/package/donsetch"><img src="https://img.shields.io/npm/dm/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=npm" alt="Monthly npm downloads"></a>
   <a href="https://github.com/dondai44423/donsetch/stargazers"><img src="https://img.shields.io/github/stars/dondai44423/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=stars" alt="GitHub stars"></a>
 </p>
@@ -67,7 +68,7 @@ npm install -g donsetch
 donsetch setup
 ```
 
-The first `donsetch` command downloads a SHA256-verified release binary (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
+The first `donsetch` command downloads a release binary [verified against the npm package’s SHA-256 pin](SECURITY.md#verify-a-release) (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
 
 | Platform / Agent | Install or connect |
 |---|---|
@@ -196,7 +197,9 @@ The CLI and MCP tools use the same engine. No account setup sits between install
 | `web_crawl` | A site model, a plan, or a bounded crawl with a digest and resumable job | `mode`, `focus`, `max_pages`, `job`, `handle` |
 | `web_screenshot` | A rendered PNG through an installed Chromium-family browser | `full_page`, `wait_ms`, `deadline_ms` |
 
-Your agent chooses what to read next. DonSeTch supplies the tools.
+If your agent keeps choosing built-in tools, add the [short routing instructions](docs/setup.md#help-your-agent-choose-donsetch) to its project instructions. Restart the session after an upgrade so the agent sees the current tools.
+
+Fetch accepts public URLs only. URLs with a username or password are rejected before any request. For HTTP Basic Auth or a signed-in page, use a separate browser such as Bladebro.
 
 > [!NOTE]
 > **What to expect from keyless local search:** Public search engines rate-limit aggressively, so some engines will go into cooldown or fail temporarily after use and need time to recover. Don't expect every engine to work without issues on every run—that's normal. Because DonSeTch spreads queries across multiple engines and routes around cooled-down ones, local search still produces usable results most of the time, which is enough for nearly all day-to-day work. If you run heavy, continuous research sessions, every local engine can end up rate-limited or in cooldown at once; for that workload, configure an [optional search provider / self-hosted SearXNG](#optional-keys) or a [proxy pool](#proxies-without-the-guesswork) (both available in `donsetch settings`).
@@ -232,13 +235,15 @@ Amounts match by value: `15M` can find `EUR 15 000 000`. An unread portion makes
 
 When the local engine honestly cannot read a page — a challenge it cannot mint, a shell that never hydrates — tier 2 renders that one page in an owned [Bladebro](https://github.com/dondai44423/bladebro) browser and feeds the resulting DOM through the same extractor, wall detector and content contract. The browser never gets the final word: a rendered challenge page is still a wall, and a short rendered page is content. The rendered page is then kept with its age, so the next read of that URL costs milliseconds instead of another browser; and what the render proves — the browser's cookie jar, the page's own request contract — is kept only where a local read proves it again, so a site that needed one render stops needing it. A host whose renders never carry content stops being escalated at all. Your agent sees one tool either way — the answer says which transport served it (`browser:lane0`, `browser:cache`) and carries the escalation trace.
 
+Browser reads honor [Chrome startup flags](docs/setup.md#chrome-startup-flags-for-browser-reads) from `BLADE_CHROME_FLAGS`. Changing the requested language restarts the browser for that lane. Cached pages stay separate by language.
+
 **The client stays consistent.** TLS, HTTP/2, headers, hints, and cookies belong to one identity. A clearance is spent by the identity that earned it. Successful identities and routes are learned per site.
 
 **JavaScript runs when it has a job.** A challenge can mint clearance in V8. An application shell can run its own program against a data-only DOM. Nothing is laid out or painted. When a successful content run reveals a reusable data request, the fetcher stores that request and replays it over HTTP on later encounters. A broken replay is discarded and re-learned. A reply built from a replay is marked `fetch: replay` (`transport: "replay"` over MCP) and starts with a note that the page was not loaded. With `--replay-contract off` (`replay_contract: "off"` over MCP), the page is loaded, and the saved request is removed once the page was read.
 
 **Search ranks evidence.** Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
 
-**PDFs use text and pixels together.** PDFium supplies glyphs and rendered pixels from the same document. DonSeTch uses both to recover reading order, tables, and forms. Scans and corrupt text regions can use optional OCR, with uncertainty marked. The PDF page limit is configurable through `donsetch settings set fetch.pdf_max_pages 500` or the interactive Fetch tab. Truncated reads are marked partial.
+**PDFs use text and pixels together.** PDFium supplies glyphs and rendered pixels from the same document. DonSeTch uses both to recover reading order, tables, and forms. Scans and corrupt text regions can use optional OCR, with uncertainty marked. Set size, page and OCR limits in `donsetch settings fetch`. [PDF reads](docs/tools.md#fetch) flag unread pages as partial. A corrupt, encrypted or oversized PDF returns an error for that file, so other URLs in the batch can still succeed.
 
 [Architecture, cache behavior, local state, and source map →](docs/architecture.md)
 
@@ -373,6 +378,10 @@ Settings live in `donsetch.toml`. Precedence: defaults → legacy environment �
 
 [Config paths, browser setup, Docker, HTTP transport, and troubleshooting →](docs/setup.md)
 
+## Development
+
+**Run `just` first.** It shows where the checkout sends builds and tests. In a server-backed checkout, edit and review files here. Use the [development workflow](CONTRIBUTING.md#development-workflow) for all builds, tests, benchmarks and browser checks. [Coding agents](AGENTS.md) follow the same workflow.
+
 ## Documentation
 
 | Guide | What's inside |
@@ -386,7 +395,7 @@ Settings live in `donsetch.toml`. Precedence: defaults → legacy environment �
 | [Firecrawl Cloud comparison](docs/firecrawl-comparison.md) | Fetch, crawl and search results, examples, environment, and methodology. |
 | [Local rules](docs/rules.md) | Refuse a host before fetching and give the agent your instructions. |
 | [Bright Data](docs/brightdata.md) | Optional SERP and Web Unlocker setup. |
-| [Contributing](CONTRIBUTING.md) | Development loop, tests, PRs, and releases. |
+| [Development workflow](CONTRIBUTING.md#development-workflow) | Build host, tests, issue reproduction, PRs and releases. |
 
 ## Support the project
 

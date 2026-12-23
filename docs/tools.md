@@ -6,6 +6,10 @@ Run `donsetch tools` for live MCP JSON schemas or `donsetch <command> --help` fo
 
 ## Fetch
 
+Use a public URL without a username or password. Since 3.2.4, fetch rejects credentials in the URL before it contacts the site. HTTP Basic Auth is unsupported, including with `tier2="force"`. Use a separate authenticated browser such as Bladebro for protected sites. Keep credentials out of prompts, shell history and shared logs.
+
+The old `tier` argument is rejected. Omit it for automatic browser fallback. Use `mode` on crawl only. If a full page is cut off, `next_action` shows how to continue at `next_offset` or request a smaller view. For links, pass `links="handles"` and reuse the returned handles in the same MCP session.
+
 ```bash
 donsetch fetch https://example.com
 donsetch fetch https://docs.python.org/3/library/asyncio-task.html --focus "cancel a task"
@@ -31,13 +35,15 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
 | `transcript` | `--transcript` / `--transcript=<lang>` | YouTube videos: fetch and append timestamped transcript (`true` for default/English, or BCP-47 code like `es`); off by default to save tokens, searchable by `focus`, `must_contain`, and `section` |
 | `tier2` | `--tier2` | Per-call browser render control: `auto` (default, escalate only on wall/shell), `force` (render directly in the owned browser), or `off` (stay strictly local HTTP/V8) |
 | `replay_contract` | `--replay-contract` | Saved API request that may be replayed instead of loading the page: `auto` (default), or `off` (load the page; use when a result with `transport: "replay"` looks wrong or incomplete). See "Replayed answers" below |
-| `lang` | `--lang` | Explicit BCP-47 locale (e.g. `en-US`, `de-DE`) for `Accept-Language` and Tier-2 browser locale emulation (overrides `[persona] locale` for this call) |
+| `lang` | `--lang` | BCP-47 locale (e.g. `en-US`, `de-DE`) for `Accept-Language` and browser emulation. Overrides `[persona] locale` for this call. A change of locale restarts the lane. Rendered snapshots are separate for each locale. |
 | `deadline_ms` | `--deadline-ms` | Hard call budget: 500–600,000 ms (per URL in batches) |
 
 - **Robots policy:** `web_fetch` is direct single-URL retrieval and does not fetch or enforce `robots.txt` (unlike `web_crawl`, which enforces `robots.txt` by default via `respect_robots: true`); configure `[rules.url]` for operator-level URL allow/deny policy.
 
 - **Mutually exclusive views:** `must_contain`, `focus`, `toc`, and `since_last` cannot combine with one another (`section` narrows `must_contain`, `focus`, or full reads; `offset` paginates full/section reads).
-- **PDFs:** detected by `Content-Type` or `%PDF` magic bytes; fuses PDFium glyphs + pixels for layout, tables, and AcroForms, running PP-OCR on scanned/corrupt regions with explicit uncertainty markers. The configurable `fetch.pdf_max_pages` limit defaults to 500. When exceeded, the response reports partial content and the number of pages read versus the document total. Missing `must_contain` terms are then unverified rather than confirmed absent. OCR ONNX sessions bound intra-op threads (`[fetch] ocr_threads`, default auto capped at 4) and unload after idle (`[fetch] ocr_idle_secs`, default 120 s) so long-lived MCP daemons return to baseline memory and threads.
+- **PDFs** are detected by content type or the `%PDF-` header. PDFium recovers text, tables and forms. Optional OCR reads scans and damaged text layers. Set [size, page and OCR limits](setup.md#configuration) in `donsetch settings fetch`.
+- **Partial PDFs** report the readable page count in `items_found` and document total in `items_total`. Pages past the cap, pages that failed to load and scans without recovered text all make a missing phrase `unverified`.
+- **Failed PDFs** return `ok: false` for that URL. A file above the size limit returns `content.oversize`. Encrypted, corrupt or mislabeled PDFs return `content.extract`. Check `next_action` before retrying.
 - **Direct raster images:** PNG, JPEG, WebP, and GIF URLs up to 8 MiB (verified by magic bytes) return a native MCP `image` content block plus dimensions (`read_status: "image"`); on the CLI, pass `--out photo.png` to write the image bytes directly to disk. Text views (`focus`, `toc`, `section`, `must_contain`) still fail honestly on raw images.
 - **Replayed answers:** when the content of an app page is returned by an API request, that request is saved (a *replay contract*), and later reads of the URL replay it without running the page, and usually without requesting its HTML. The reply then has `transport: "replay"` and `replay_contract: "used"`, starts with a note that the page was not loaded (left out when `offset` is above 0), and omits `content_complete`; the CLI status line contains `fetch: replay`.
   - For a list, its heading is the title of the page the request was saved from, or the host name if the request was saved by an earlier version or is shared by several URLs. A single record takes its title from the JSON, an HTML fragment from its own `h1` or `h2`, or else from the host name.
@@ -60,9 +66,11 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
   - A request that another call or process saves for the URL during the read is reported as `saved` too.
 
   To clear saved requests without loading a page, use `donsetch browser reset <host> --contracts` or `donsetch settings browser`.
-- **Two transports, one contract:** the local engine answers by default. When it can only read a wall or an empty shell, tier 2 renders that one page in an owned Bladebro browser and judges the DOM exactly like a served document — a rendered challenge page is still a wall, and a rendered short page is content. `meta.transport` is how the content was obtained (`local`, `replay` for a saved API request sent without loading the page, `browser:laneN`, `browser:cache`), `meta.rendered`/`meta.rendered_age_ms` mark a rendered snapshot and its age, and `_meta` carries every escalation step (`tier2 skip|first|render|judge|harvest`). What a render proves is kept only where a local read proves it again — the browser's cookie jar (proven by a request that comes back as anything but a challenge) and the page's own request contract (proven by the replay that, on every use, re-checks its shape and that it is not a menu with the page itself among its entries); `donsetch browser status` shows each host's rung and how often it held, and `donsetch browser harvest off` (`[browser] harvest = "off"`) disables that capture for fastest single-page renders at the cost of repeating browser renders on sibling pages. `donsetch browser off` (or `[browser] tier = "off"`) keeps the local engine as the whole system; native Bladebro ships bundled with DonSeTch releases and auto-installs with SHA-256 verification when missing (or on demand via `donsetch browser install`).
+- **Two transports, one contract:** the local engine answers by default. When it can only read a wall or an empty shell, tier 2 renders that one page in an owned Bladebro browser and judges the DOM exactly like a served document — a rendered challenge page is still a wall, and a rendered short page is content. `meta.transport` is how the content was obtained (`local`, `replay` for a saved API request sent without loading the page, `browser:laneN`, `browser:cache`), `meta.rendered`/`meta.rendered_age_ms` mark a rendered snapshot and its age, and `_meta` carries every escalation step (`tier2 skip|first|render|judge|harvest`). What a render proves is kept only where a local read proves it again — the browser's cookie jar (proven by a request that comes back as anything but a challenge) and the page's own request contract (proven by the replay that, on every use, re-checks its shape and that it is not a menu with the page itself among its entries); `donsetch browser status` shows each host's rung and how often it held, and `donsetch browser harvest off` (`[browser] harvest = "off"`) disables that capture for fastest single-page renders at the cost of repeating browser renders on sibling pages. `donsetch browser off` (or `[browser] tier = "off"`) keeps the local engine as the whole system; releases bundle Bladebro. For source installs, see [browser setup](setup.md#browser-for-screenshots).
 
 ## Search
+
+Search accepts neither `tier` nor `tier2`. Send related queries together with `query_variants` and pass the selected search handles to `web_fetch` in the same MCP session. In shell scripts use URLs and `--json` so a line limit such as `head` cannot cut off the result or its metadata.
 
 ```bash
 donsetch search "rust async cancellation" --intent code --max-results 5
@@ -143,7 +151,7 @@ donsetch crawl forget docs.python.org
 
 | Mode / CLI verb | Work |
 |---|---|
-| `full` (default) / `run` | Plan over the site model, execute one page at a time per host, persist job `<id>`, and return the evidence digest + `pN` handles |
+| `full` (default) / `run` | Plan over the site model, start serially and allow bounded parallel reads on healthy hosts without a crawl delay, persist job `<id>`, and return the evidence digest + `pN` handles |
 | `map` | Build/read the site model (`llms.txt`, sitemaps, feeds, seed/hub links): site kind, sections, families, URL counts, freshness — zero content-page fetches |
 | `plan` / `explain` | Preview planned pages (topics → breadth → family members + reserves) with per-row reasons and cost; `explain` (`explain=true`) adds the scored candidate table |
 | `get` | Read stored page `pN` from a job (`--job <id>`, defaults to newest) with zero network I/O; supports `--section` and `--offset` |
@@ -174,7 +182,7 @@ donsetch screenshot https://example.com --out page.png
 donsetch screenshot https://example.com --full-page --wait-ms 1500
 ```
 
-Launches an [installed Chromium-family browser](setup.md#browser-for-screenshots) with an isolated throwaway profile — or attaches an isolated incognito target on an external CDP browser via `browser.cdp_url` (`DONSETCH_BROWSER__CDP_URL`) on hosts without local Chrome (default settle `600 ms`, `wait_ms` up to `5,000 ms`, default deadline `60 s`), checking document requests against SSRF and local rules. MCP returns the inline PNG block plus server-local path.
+Launches an [installed Chromium-family browser](setup.md#browser-for-screenshots) with an isolated throwaway profile — or attaches an isolated incognito target on an external CDP browser via `browser.cdp_url` (`DONSETCH_BROWSER__CDP_URL`) sharing DonSeTch’s loopback network (default settle `600 ms`, `wait_ms` up to `5,000 ms`, default deadline `60 s`), checking document requests against SSRF and local rules. MCP returns the inline PNG block plus server-local path.
 
 ## Result contract
 

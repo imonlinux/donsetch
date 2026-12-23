@@ -34,12 +34,15 @@ ARG INSTALL_CHROME=false
 # (__isoc23_strtoll/strtoull), so they will not link against an older
 # glibc — and a binary built against a newer glibc will not run on one.
 # rust:slim and debian:trixie-slim track Debian trixie together.
-FROM rust:slim AS builder
+FROM rust:slim@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS builder
 
 # Install build dependencies for boring-sys (BoringSSL) and PDFium.
 # Go is required by BoringSSL's build system; NASM builds the x86_64
 # crypto assembly; libclang drives bindgen. No system linker is needed:
 # build.rs links PDFium with the Rust toolchain's own rust-lld.
+RUN sed -i 's|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/20261219T000000Z|;s|http://deb.debian.org/debian$|http://snapshot.debian.org/archive/debian/20261219T000000Z|' /etc/apt/sources.list.d/debian.sources \
+    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/90snapshot
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
         cmake \
         g++ \
@@ -60,7 +63,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # classic builds) selects the tarball so arm64 builds work too.
 ARG TARGETARCH
 RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
-    && curl -fsSL "https://go.dev/dl/go1.23.4.linux-${arch}.tar.gz" -o /tmp/go.tar.gz \
+    && curl -fsSL "https://go.dev/dl/go1.27.5.linux-${arch}.tar.gz" -o /tmp/go.tar.gz \
+    && case "$arch" in \
+         amd64) hash=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;; \
+         arm64) hash=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;; \
+         *) exit 1 ;; esac \
+    && echo "$hash  /tmp/go.tar.gz" | sha256sum -c - \
     && tar -C /usr/local -xzf /tmp/go.tar.gz \
     && rm /tmp/go.tar.gz
 
@@ -148,7 +156,11 @@ RUN set -eu; \
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 # Minimal Debian image for runtime — trixie, matching the builder stage's
 # glibc generation (see the glibc note on the builder stage above)
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+# Use the same signed Debian package snapshot for each architecture.
+RUN sed -i 's|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/20261219T000000Z|;s|http://deb.debian.org/debian$|http://snapshot.debian.org/archive/debian/20261219T000000Z|' /etc/apt/sources.list.d/debian.sources \
+    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/90snapshot
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
