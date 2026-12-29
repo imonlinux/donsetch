@@ -29,6 +29,38 @@ pub mod render;
 pub mod score;
 pub mod view;
 
+/// True when a two-column Markdown table row is a machine key/value metric or
+/// identifier pair (such as `| user_id | 85bc5744-... |`, `| __typename | Tweet |`,
+/// or `| quota_rate | 1 |`) rather than an authored documentation row whose
+/// second column carries prose description.
+pub(crate) fn is_metric_kv_row(cells: &[&str]) -> bool {
+    if cells.len() != 2 {
+        return false;
+    }
+    let key = cells[0];
+    let val = cells[1];
+    if key.is_empty() || val.is_empty() {
+        return false;
+    }
+    let is_snake = key
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && key.contains('_');
+    let is_ident_key = key == "id"
+        || key.starts_with("__")
+        || key.ends_with("_id")
+        || key.ends_with("Id")
+        || key.ends_with("ID")
+        || key.ends_with("Uuid")
+        || key.ends_with("Guid");
+    if !is_snake && !is_ident_key {
+        return false;
+    }
+    // Prose descriptions (multi-word sentences in a docs parameter table) are
+    // never metric/identifier scalar values.
+    val.split_whitespace().count() <= 2 && !val.contains(". ")
+}
+
 /// Rows of identifiers and numbers with almost no prose: a metrics/config
 /// table (a WAF quota reply), not a document. A page of records carries names,
 /// sentences or repeated prose; this does not.
@@ -42,14 +74,7 @@ pub(crate) fn metric_table(markdown: &str) -> bool {
         }
         if line.starts_with('|') {
             let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-            // A vertical key/value table: `| user_id | <uuid> |`, one snake_case
-            // metric per row. A record table has a header row and more columns.
-            if cells.len() == 2
-                && cells[0]
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                && cells[0].chars().any(|c| c == '_')
-            {
+            if is_metric_kv_row(&cells) {
                 keys += 1;
             }
         } else if !line.starts_with('-') {
@@ -162,6 +187,32 @@ pub struct Extracted {
     pub via: Option<&'static str>,
     /// Source-side omission, independent of output pagination or read filters.
     pub partial: Option<PartialContent>,
+}
+
+impl Extracted {
+    /// Full reads include PDF diagnostics. Only document text can supply
+    /// headings, passages or phrase matches.
+    pub(crate) fn view_source(&self, view: &view::View) -> &str {
+        if self.pdf_pages.is_none() || !view.is_projection() {
+            return &self.markdown;
+        }
+        if self.blocks_total == 0 {
+            return "";
+        }
+        // Only generated notes precede the PDF's source header. The same
+        // words printed in the document after that header stay searchable.
+        let mut text = self.markdown.as_str();
+        while text.starts_with("*[pdf: ")
+            && let Some((line, rest)) = text.split_once('\n')
+            && line.ends_with("]*")
+            && let Some(body) = rest.strip_prefix('\n')
+        {
+            text = body;
+        }
+        // The renderer writes one compact citation and a blank line
+        // before the first block. A filename is not a phrase in the PDF.
+        text.split_once("\n\n").map_or("", |(_, body)| body)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -385,6 +436,8 @@ fn finish_pdf(
     if readable < parsed.page_count {
         let reason = if parsed.pages_attempted < parsed.page_count {
             "PDF page limit"
+        } else if parsed.oversized_pages > 0 {
+            "PDF per-page character limit"
         } else if loaded < parsed.pages_attempted {
             "PDF page failed to load"
         } else {
@@ -687,7 +740,8 @@ pub fn extract(
             && (extracted.total_chars < fallback::FALLBACK_MIN_TEXT
                 || extracted.blocks_total == 0));
     if needs_fallback
-        && let Some(mut fb) = fallback::text_fallback(&html_text, &meta, url, opts, max_chars)
+        && let Some(&root) = roots.first()
+        && let Some(mut fb) = fallback::text_from_root(&doc, root, &meta, url, opts, max_chars)
         && (extracted.thin || fb.total_chars > extracted.total_chars)
     {
         // Comic/gallery pages go thin and fall back here; the
@@ -826,7 +880,7 @@ fn downstream(
     neutral_identity: Option<String>,
     page: Option<crate::detect::substance::Verdict>,
 ) -> Result<Extracted, ExtractError> {
-    let identity = neutral_identity.unwrap_or_else(|| {
+    let mut identity = neutral_identity.unwrap_or_else(|| {
         render::render(
             meta,
             url,
@@ -849,6 +903,14 @@ fn downstream(
     }
 
     let blocks_total = all_blocks.len();
+    // The title and URL alone cannot verify a page. The initial verdict
+    // sees the whole document, including regions discarded by extraction.
+    let page = match page {
+        Some(v) if v.is_content() && blocks_total == 0 => {
+            Some(crate::detect::substance::Verdict::Empty)
+        }
+        other => other,
+    };
 
     // Content images for on-demand OCR (v3) : capped, order kept.
     let images: Vec<(String, String)> = all_blocks
@@ -893,13 +955,12 @@ fn downstream(
         None => kept,
     };
 
-    // Render markdown (frontmatter + blocks) then paginate.
-    // Fast path: when focus is unset and include_links is false (the default),
-    // `identity` was already rendered from the exact same `all_blocks` with
-    // `ExtractOptions::default()` — reuse it instead of running `collapse_repeats`
-    // and full markdown serialization a second time.
+    // Measure the unfiltered document before adding any reader notes. The
+    // default read can then reuse its buffer through to the final result.
+    let source_len = identity.len();
+    let fingerprint = crate::pages::history::PageHistory::fingerprint(&identity);
     let mut full = if opts.focus.is_none() && !opts.include_links {
-        identity.clone()
+        std::mem::take(&mut identity)
     } else {
         render::render(meta, url, &kept, opts)
     };
@@ -913,8 +974,14 @@ fn downstream(
 
     // Engine notes first (PDF scan flags etc.) : they frame any
     // other trust signal that follows.
-    for note in &notes {
-        full = format!("*[pdf: {note}]*\n\n{full}");
+    if !notes.is_empty() {
+        let mut prefix = String::new();
+        for note in notes.iter().rev() {
+            prefix.push_str("*[pdf: ");
+            prefix.push_str(note);
+            prefix.push_str("]*\n\n");
+        }
+        full.insert_str(0, &prefix);
     }
 
     // Focus miss → agent must not quote wrong content.
@@ -934,32 +1001,22 @@ fn downstream(
 
     // Broad matches can cost more than a plain read once context and the
     // omission manifest are included. Preserve explicit miss/engine notes.
-    let neutral = ExtractOptions {
-        include_links: opts.include_links,
-        ..Default::default()
-    };
-    let unfocused = if opts.focus.is_some() && opts.include_links {
-        std::borrow::Cow::Owned(render::render(
-            meta,
-            url,
-            &all_blocks.iter().collect::<Vec<_>>(),
-            &neutral,
-        ))
-    } else {
-        std::borrow::Cow::Borrowed(identity.as_str())
-    };
-    if opts.focus.is_some()
-        && !focus_fell_back
-        && notes.is_empty()
-        && full.len().saturating_mul(5) > unfocused.len().saturating_mul(4)
-    {
-        full = format!(
-            "*[focus: less than 20% saving : showing full content]*\n\n{}",
-            unfocused
-        );
-        blocks_shown = blocks_total;
-        focus_omitted = false;
-        kept = all_blocks.iter().collect();
+    if opts.focus.is_some() && !focus_fell_back && notes.is_empty() {
+        let unfocused = if opts.include_links {
+            let neutral = ExtractOptions {
+                include_links: true,
+                ..Default::default()
+            };
+            render::render(meta, url, &all_blocks.iter().collect::<Vec<_>>(), &neutral)
+        } else {
+            identity
+        };
+        if full.len().saturating_mul(5) > unfocused.len().saturating_mul(4) {
+            full = format!("*[focus: less than 20% saving : showing full content]*\n\n{unfocused}");
+            blocks_shown = blocks_total;
+            focus_omitted = false;
+            kept = all_blocks.iter().collect();
+        }
     }
     // JS-shell warning: the agent must know the content
     // below is likely incomplete : the local engine could
@@ -989,7 +1046,6 @@ fn downstream(
     // return the full page instead of the section).
     // Shell detection measures source yield, never the deliberately narrowed
     // focus projection. Otherwise a successful focus would read as a shell.
-    let source_len = identity.len();
     let density = if raw_len > 0 {
         source_len as f64 / raw_len as f64
     } else {
@@ -1036,7 +1092,12 @@ fn downstream(
         };
         full = format!("*[note: {note}]*\n\n{full}");
     }
-    let (slice, next) = paginate(&full, opts.offset, max_chars);
+    let total_chars = full.len();
+    let (slice, next) = if opts.offset == 0 && total_chars <= max_chars {
+        (full, None)
+    } else {
+        paginate(&full, opts.offset, max_chars)
+    };
     let tokens_est = slice.len() / 4;
 
     let content_kind = classify(&kept);
@@ -1049,7 +1110,7 @@ fn downstream(
         byline: meta.byline.clone(),
         published: meta.published.clone(),
         site: meta.site.clone(),
-        total_chars: full.len(),
+        total_chars,
         next_offset: next,
         blocks_total,
         blocks_shown,
@@ -1064,7 +1125,7 @@ fn downstream(
         quality,
         pdf_pages,
         images,
-        fingerprint: Some(crate::pages::history::PageHistory::fingerprint(&identity)),
+        fingerprint: Some(fingerprint),
         via: None,
         partial: None,
     })

@@ -884,8 +884,8 @@ pub fn print_top_help() {
             "# connect your AI agent (interactive setup UI)",
         ),
         (
-            "donsetch search \"rust async\" --intent code",
-            "# ranked web sources",
+            "donsetch search \"async site:doc.rust-lang.org/book\"",
+            "# search one section",
         ),
         (
             "donsetch fetch https://example.com --focus \"api\"",
@@ -951,7 +951,7 @@ pub fn print_top_help() {
         ),
         (
             "proxy",
-            "Manage SOCKS5/HTTP proxy pool (add, list, check, fetch, crawl)",
+            "Manage HTTP/SOCKS5 proxies and check DNS routing (settings proxies)",
         ),
         (
             "keys",

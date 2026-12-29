@@ -226,10 +226,10 @@ enum Interface {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum WireGuardKey {
-    /// No resolver SSRF guard (`once()` or proxied egress).
+    /// No resolver guard (private egress explicitly enabled on a proxy).
     None,
     /// Shared public-only SSRF guard (all `allow_private == false` hosts).
-    PublicOnly,
+    PublicOnly { proxy_remote_dns: bool },
     /// Host-scoped private-allowed SSRF guard (evicted on `release()`).
     PrivateHost(String),
 }
@@ -243,9 +243,7 @@ pub struct Worker {
     shared_pool: Option<Arc<crate::http::SharedPool>>,
     /// The egress of the fetch in progress.
     proxy: Option<String>,
-    /// The document guard for this fetch: its resolver pins every name the
-    /// document's connection resolves, redirects included. None through a
-    /// proxy, where the proxy resolves.
+    /// Document guard and DNS policy for this request, redirects included.
     guard: Option<Arc<crate::envelope::Guard>>,
     guard_key: WireGuardKey,
     /// The redirect and header rules of the fetch in progress.
@@ -685,6 +683,7 @@ impl Worker {
             &contract_host,
             options.allow_private,
             options.policy.engine_url.clone(),
+            options.policy.proxy_remote_dns,
         );
         if let Err(error) = guard.check_url(&request_url) {
             attempts.push(Attempt {
@@ -874,6 +873,24 @@ impl Worker {
         allow_private: bool,
         timeout: Duration,
     ) -> CookieProof {
+        self.prove_cookies_via(
+            &crate::Request::proof(url, allow_private, timeout),
+            host,
+            identity_name,
+            cookies,
+        )
+    }
+
+    pub(crate) fn prove_cookies_via(
+        &mut self,
+        request: &crate::Request,
+        host: &str,
+        identity_name: &str,
+        cookies: &[StoredCookie],
+    ) -> CookieProof {
+        let url = request.url.as_str();
+        let allow_private = request.allow_private;
+        let timeout = request.deadline;
         let empty = CookieProof {
             ok: false,
             status: 0,
@@ -889,25 +906,22 @@ impl Worker {
             self.state
                 .store_cookies(&host, identity.name, cookies.to_vec());
         }
-        self.proxy = None;
-        self.guard_key = if allow_private {
-            WireGuardKey::PrivateHost(host.clone())
-        } else {
-            WireGuardKey::PublicOnly
-        };
-        let guard = crate::envelope::Guard::with_policy(
+        let guard = crate::envelope::Guard::with_route(
             crate::envelope::Limits::default(),
             if allow_private { &host } else { "" },
             allow_private,
+            request.policy.engine_url.clone(),
+            request.policy.proxy_remote_dns,
         );
         // Validate literal IPs, localhost, credentials, and unsafe ports up front
         // and on every redirect hop (`wreq` bypasses `GuardedResolver` for literal IPs).
         if guard.check_url(url).is_err() {
             return empty;
         }
-        let hop_guard_ref = Arc::clone(&guard);
-        self.guard = Some(guard);
+        let hop_guard_ref = guard;
+        self.proxy = request.proxy.clone();
         self.policy = crate::http::Policy {
+            proxy_remote_dns: request.policy.proxy_remote_dns,
             follow: true,
             request_max: timeout,
             hop: Some(Arc::new(move |_from, next| {
@@ -919,6 +933,7 @@ impl Worker {
             hop_cookies: self.cookie_lookup(identity.name),
             ..crate::http::Policy::default()
         };
+        self.set_document_guard(Some(&host), allow_private);
         let cookie = self.state.cookie_header_for(url, identity.name);
         let result = self.wire(identity).and_then(|wire| {
             wire.call(
@@ -977,6 +992,20 @@ impl Worker {
         allow_private: bool,
         timeout: Duration,
     ) -> ContractProof {
+        self.prove_contract_via(
+            &crate::Request::proof(doc_url, allow_private, timeout),
+            contract,
+            extra_cookies,
+        )
+    }
+
+    pub(crate) fn prove_contract_via(
+        &mut self,
+        request: &crate::Request,
+        contract: &crate::mine::MinedContract,
+        extra_cookies: &[StoredCookie],
+    ) -> ContractProof {
+        let doc_url = request.url.as_str();
         let Some(identity) = identity::lookup(&contract.identity) else {
             return ContractProof::default();
         };
@@ -992,13 +1021,14 @@ impl Worker {
         let guard = crate::envelope::Guard::with_route(
             limits.clone(),
             &contract_host,
-            allow_private,
-            self.policy.engine_url.clone(),
+            request.allow_private,
+            request.policy.engine_url.clone(),
+            request.policy.proxy_remote_dns,
         );
         if guard.check_url(&request_url).is_err() {
             return ContractProof::default();
         }
-        let Ok(wire) = Wire::guarded(identity, &guard, self.proxy.as_deref()) else {
+        let Ok(wire) = Wire::guarded(identity, &guard, request.proxy.as_deref()) else {
             return ContractProof::default();
         };
         let cookie = self.state.cookie_header_for(&request_url, identity.name);
@@ -1013,7 +1043,7 @@ impl Worker {
                 method: &contract.method,
                 url: &request_url,
                 cookie: cookie.as_deref(),
-                timeout,
+                timeout: request.deadline,
                 extra: &extra,
                 body: body.as_deref(),
                 cap: Some(limits.response_body_max),
@@ -1206,7 +1236,7 @@ impl Worker {
             self.proxy.as_deref(),
             200,
             options.allow_private,
-            options.policy.engine_url.clone(),
+            Some(&options.policy),
         ) {
             Ok(lane) => lane,
             Err(error) => {
@@ -1235,7 +1265,9 @@ impl Worker {
         let mut lane_host = gate_host.clone();
         let mut reload_note: Option<String> = None;
         if std::env::var("V5_ENGINE_LOG").is_ok() {
-            eprintln!(
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
                 "[engine] reload check: navigate={:?} cookies={} url={}",
                 lane.navigate,
                 lane.cookies.len(),
@@ -1267,7 +1299,9 @@ impl Worker {
                     .store_cookies(&gate_host, identity.name, lane.cookies.clone());
                 let reload_cookie = self.state.cookie_header_for(&response.url, identity.name);
                 if std::env::var("V5_ENGINE_LOG").is_ok() {
-                    eprintln!(
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr(),
                         "[engine] reload cookies: {} in the jar",
                         reload_cookie
                             .as_deref()
@@ -1289,7 +1323,9 @@ impl Worker {
                 };
                 if let Some(reloaded) = reloaded {
                     if std::env::var("V5_ENGINE_LOG").is_ok() {
-                        eprintln!(
+                        use std::io::Write;
+                        let _ = writeln!(
+                            std::io::stderr(),
                             "[engine] reload -> {} {}B",
                             reloaded.status,
                             reloaded.body.len()
@@ -1327,13 +1363,16 @@ impl Worker {
                             self.proxy.as_deref(),
                             200,
                             options.allow_private,
-                            options.policy.engine_url.clone(),
+                            Some(&options.policy),
                         ) {
                             Ok(second) => {
                                 if std::env::var("V5_ENGINE_LOG").is_ok() {
-                                    eprintln!(
+                                    use std::io::Write;
+                                    let _ = writeln!(
+                                        std::io::stderr(),
                                         "[engine] reload lane stop={} text={} chars",
-                                        second.stop, second.text_chars
+                                        second.stop,
+                                        second.text_chars
                                     );
                                 }
                                 reload_note = Some(format!(
@@ -1348,7 +1387,11 @@ impl Worker {
                             }
                             Err(error) => {
                                 if std::env::var("V5_ENGINE_LOG").is_ok() {
-                                    eprintln!("[engine] reload lane error: {error}");
+                                    use std::io::Write;
+                                    let _ = writeln!(
+                                        std::io::stderr(),
+                                        "[engine] reload lane error: {error}"
+                                    );
                                 }
                             }
                         }
@@ -1358,8 +1401,10 @@ impl Worker {
         }
         let lane_ms = lane.ms.max(lane_started.elapsed().as_secs_f64() * 1000.0);
         if std::env::var("V5_ENGINE_LOG").is_ok() {
+            use std::io::Write;
             for entry in &lane.transcript {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "[engine] transcript {} {} {}B",
                     entry.status,
                     entry.url,
@@ -1730,6 +1775,7 @@ impl Worker {
     /// wires (a wire's runtime runs its connections only while a request is
     /// in flight).
     fn release(&mut self) {
+        self.proxy = None;
         let policy = std::mem::take(&mut self.policy);
         self.guard = None;
         let prev_guard = std::mem::replace(&mut self.guard_key, WireGuardKey::None);
@@ -1767,6 +1813,28 @@ impl Worker {
         }
     }
 
+    // Both client pools separate local and remote DNS, even for the same proxy.
+    fn set_document_guard(&mut self, host: Option<&str>, allow_private: bool) {
+        let Some(host) = host.filter(|_| self.proxy.is_none() || !allow_private) else {
+            self.guard = None;
+            self.guard_key = WireGuardKey::None;
+            return;
+        };
+        let proxy_remote_dns = self.proxy.is_some() && self.policy.proxy_remote_dns;
+        self.guard_key = if allow_private {
+            WireGuardKey::PrivateHost(host.to_owned())
+        } else {
+            WireGuardKey::PublicOnly { proxy_remote_dns }
+        };
+        self.guard = Some(crate::envelope::Guard::with_route(
+            crate::envelope::Limits::default(),
+            if allow_private { host } else { "" },
+            allow_private,
+            None,
+            proxy_remote_dns,
+        ));
+    }
+
     /// One request as `once` describes it ([`crate::Once`]).
     pub fn once(&mut self, once: &crate::Once) -> Result<crate::Reply, String> {
         let name = once.identity.as_deref().unwrap_or("chrome-local");
@@ -1778,21 +1846,7 @@ impl Worker {
             .ok_or_else(|| format!("request: not a URL: {}", once.url))?;
         self.proxy = once.proxy.clone();
         self.policy = once.policy.clone();
-        if self.proxy.is_none() || !once.allow_private {
-            self.guard_key = if once.allow_private {
-                WireGuardKey::PrivateHost(host.clone())
-            } else {
-                WireGuardKey::PublicOnly
-            };
-            self.guard = Some(crate::envelope::Guard::with_policy(
-                crate::envelope::Limits::default(),
-                if once.allow_private { &host } else { "" },
-                once.allow_private,
-            ));
-        } else {
-            self.guard = None;
-            self.guard_key = WireGuardKey::None;
-        }
+        self.set_document_guard(Some(&host), once.allow_private);
         let stateless_redirect = is_stateless_redirect_url(&once.url);
         let cookie = if once.cookies && !stateless_redirect {
             self.policy.hop_cookies = self.cookie_lookup(identity.name);
@@ -1859,21 +1913,7 @@ impl Worker {
         let host = url::Url::parse(url)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase));
-        if let Some(host) = host.filter(|_| self.proxy.is_none() || !options.allow_private) {
-            self.guard_key = if options.allow_private {
-                WireGuardKey::PrivateHost(host.clone())
-            } else {
-                WireGuardKey::PublicOnly
-            };
-            self.guard = Some(crate::envelope::Guard::with_policy(
-                crate::envelope::Limits::default(),
-                if options.allow_private { &host } else { "" },
-                options.allow_private,
-            ));
-        } else {
-            self.guard = None;
-            self.guard_key = WireGuardKey::None;
-        }
+        self.set_document_guard(host.as_deref(), options.allow_private);
         let outcome = self.through_cache(url, options);
         // A stale search URL: the site moved its search page and answers the old
         // one with a 404 (Sephora's `/shop?keyword=…` → `/error/404`). Every
@@ -1939,7 +1979,12 @@ impl Worker {
                 .next()
                 .unwrap_or_default(),
         };
-        let key = cache::key(&first, options.proxy.as_deref(), url);
+        let key = cache::route_key(
+            &first,
+            options.proxy.as_deref(),
+            url,
+            options.policy.proxy_remote_dns,
+        );
         let cookie = self.state.cookie_header_for(url, &first);
         let trust = match self.state.origins.get(&host) {
             Some(origin) if origin.distrust_until_unix > now => cache::Trust::Distrusted,
@@ -2011,7 +2056,12 @@ impl Worker {
             }
             return outcome;
         };
-        let key = cache::key(captured.identity, options.proxy.as_deref(), url);
+        let key = cache::route_key(
+            captured.identity,
+            options.proxy.as_deref(),
+            url,
+            options.policy.proxy_remote_dns,
+        );
         if checking_promise {
             let kept = captured.revalidated.is_some()
                 || self.pending.as_ref().is_some_and(|pending| {
@@ -3656,7 +3706,7 @@ impl Worker {
                                 self.state.spendable(&mint_host, engine_identity.name),
                                 self.proxy.as_deref(),
                                 options.allow_private,
-                                options.policy.engine_url.clone(),
+                                Some(&options.policy),
                             ) {
                                 Ok(mint) => {
                                     // The challenge's own host: the asked one, or where a
@@ -3745,7 +3795,9 @@ impl Worker {
                                     });
                                     if let Some(Ok(retry)) = retry {
                                         if std::env::var("V5_ENGINE_LOG").is_ok() {
-                                            eprintln!(
+                                            use std::io::Write;
+                                            let _ = writeln!(
+                                                std::io::stderr(),
                                                 "[engine] retry {} cookie={} -> {} ({}B)",
                                                 retry_url,
                                                 retry_cookie.is_some(),

@@ -7,6 +7,8 @@
 //! Input coordinates are screen-space (top-left origin, y down, points)
 //! as produced by `engine::PdfChar`.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use super::engine::{PageChars, PdfChar};
 
 #[derive(Clone, Debug)]
@@ -38,6 +40,9 @@ pub struct Line {
     pub glyphs: usize,
     /// Stream order of the first glyph (stable tie-break for sorting).
     pub order: u32,
+    /// Stream order of the hyphen that ends the line. After
+    /// [`confirm_hyphens`], only if the next line finishes the split word.
+    pub hyphen: Option<u32>,
     pub page: usize,
 }
 
@@ -49,13 +54,20 @@ pub struct PageLines {
     pub height: f32,
     pub lines: Vec<Line>,
     pub images: usize,
-    /// Pixel-engine fusion results (regions, rules, trust). None when the
-    /// rasterizer was skipped for this page.
+    /// The lines set in columns that shared rows, by `order`: the run of the
+    /// stream that wrote each one, and the edges of its column.
+    pub columns: HashMap<u32, (usize, f32, f32)>,
+    /// Drawn borders, glyph trust and any regions found in rendered pixels.
     pub fusion: Option<crate::pdf::fusion::FusionData>,
 }
 
-/// Map unusual glyphs to readable text; returns the number of output
-/// chars (0 = drop).
+/// Logical word boundaries can be explicit even when two advances touch.
+/// Exclude the synthetic CR/LF controls PDFium puts between runs.
+fn word_space(cp: char) -> bool {
+    cp == '\t' || (cp.is_whitespace() && !cp.is_control())
+}
+
+/// Map unusual glyphs to readable text.
 fn normalize_glyph(cp: char, out: &mut String) {
     // Ligatures & friends.
     let repl: &str = match cp {
@@ -70,7 +82,7 @@ fn normalize_glyph(cp: char, out: &mut String) {
         '\u{2018}' | '\u{2019}' => "'",
         '\u{201C}' | '\u{201D}' => "\"",
         '\u{2013}' | '\u{2014}' => "-",
-        '\u{00A0}' | '\u{3000}' => " ",
+        c if word_space(c) => " ",
         _ => "",
     };
     if !repl.is_empty() {
@@ -83,16 +95,14 @@ fn normalize_glyph(cp: char, out: &mut String) {
         || c == 0x200B
         || c == 0xFEFF
         || (0xE000..=0xF8FF).contains(&c)
-        || (c < 0x20 && cp != '\t')
+        || c < 0x20
         || cp == '\u{FFFD}';
     if !drop {
         out.push(cp);
     }
 }
 
-/// Fonts whose glyphs are pictures, not text (checkboxes, logo marks,
-/// Assemble one page's chars into horizontal lines (Rot::Horiz bucket
-/// only for now; vertical lanes arrive with vertical-CJK support).
+/// Assemble horizontal lines in the canonical page frame.
 pub fn assemble(page: PageChars) -> PageLines {
     let mut chars: Vec<&PdfChar> = page
         .chars
@@ -113,6 +123,7 @@ pub fn assemble(page: PageChars) -> PageLines {
         height: page.height,
         lines: Vec::new(),
         images: page.images,
+        columns: HashMap::new(),
         fusion: None,
     };
 
@@ -122,6 +133,13 @@ pub fn assemble(page: PageChars) -> PageLines {
 
     // Note: vertical text (bucketed out above) is currently not rendered;
     // the orchestrator flags it when /.-ratio is significant.
+
+    // The stream order at which each run of text after the first starts.
+    let runs: Vec<u32> = chars
+        .windows(2)
+        .filter(|w| w[1].y1 < w[0].y1 - 1.5 * w[0].size.max(w[1].size))
+        .map(|w| w[1].order)
+        .collect();
 
     // Baseline clustering: the glyph-box BOTTOM is the invariant anchor
     // across tight/full charbox metrics : centers drift 1-3pt between
@@ -181,28 +199,189 @@ pub fn assemble(page: PageChars) -> PageLines {
         lines.push(cur);
     }
 
-    // Materialize each cluster into a Line (drop empty-text artifacts:
-    // space glyphs / kern dummies produce geometry but no text).
+    let mut rows: Vec<Vec<&PdfChar>> = Vec::new();
     for cluster in lines {
         // Duplicate-layer split: two text runs sharing a baseline band
         // with overlapping x-ranges (print overlays/shadow layers) zip
         // when x-sorted. Split bi-modal-size clusters into sub-lines.
-        let subclusters = split_duplicate_layers(cluster);
-        for cluster in subclusters {
+        for cluster in split_duplicate_layers(cluster) {
             // Layers drawn on top of each other at one baseline (a figure
             // label over its caption, fake bold) are separated before the
             // x-sort: sorting merges them into one interleaved line.
-            let layers = dedupe_exact_layers(split_overlaid_layers(cluster));
-            for mut layer in layers {
-                layer.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.order.cmp(&b.order)));
-                let line = build_line(&layer, page.index);
-                if !line.text.trim().is_empty() {
-                    out.lines.push(line);
+            rows.extend(dedupe_exact_layers(split_overlaid_layers(cluster)));
+        }
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.order.cmp(&b.order)));
+    }
+    let columns = if runs.is_empty() || rows.len() < 10 {
+        Columns::new()
+    } else {
+        split_columns(&mut rows, &runs, page.height)
+    };
+
+    // Materialize each row into a Line (drop empty-text artifacts:
+    // space glyphs / kern dummies produce geometry but no text).
+    for row in rows {
+        let mut line = build_line(&row, page.index);
+        if line.text.trim().is_empty() {
+            continue;
+        }
+        if columns.is_empty() {
+            out.lines.push(line);
+            continue;
+        }
+        // The line goes with the run that wrote most of it.
+        let mut text: Vec<_> = row.iter().filter(|c| !c.cp.is_whitespace()).collect();
+        text.sort_by_key(|c| c.order);
+        let run = (text.get(text.len() / 2)).map_or(0, |c| run_of(&runs, c.order));
+        text.retain(|c| run_of(&runs, c.order) == run);
+        let x0 = text.iter().fold(f32::MAX, |x, c| x.min(c.x0));
+        let x1 = text.iter().fold(f32::MIN, |x, c| x.max(c.x1));
+        if let Some((x0, x1)) = column_of(&columns, run, (x0, x1), line.size) {
+            line.order = text.first().map_or(line.order, |c| c.order);
+            // Not the hyphen of the other column.
+            line.hyphen = line.hyphen.filter(|&h| run_of(&runs, h) == run);
+            out.columns.insert(line.order, (run, x0, x1));
+        }
+        out.lines.push(line);
+    }
+    out
+}
+
+/// The part of a row that one run of the stream wrote. A run ends where the
+/// stream goes back up the page.
+struct Piece {
+    run: usize,
+    /// Index of its first glyph in the row.
+    start: usize,
+    x0: f32,
+    x1: f32,
+    size: f32,
+    /// Its widest inner gap.
+    gap: f32,
+    /// Where the previous line of the same run ends.
+    above: f32,
+    /// Wide columns of fixed-width numbers still belong to their rows.
+    has_letters: bool,
+}
+
+/// The left and right edges of the columns that each run wrote.
+type Columns = HashMap<usize, Vec<(f32, f32)>>;
+
+fn run_of(runs: &[u32], order: u32) -> usize {
+    runs.partition_point(|&start| start <= order)
+}
+
+/// The column of the run that holds this text, give or take a letter.
+fn column_of(columns: &Columns, run: usize, x: (f32, f32), size: f32) -> Option<(f32, f32)> {
+    let mut edges = columns.get(&run)?.iter().copied();
+    edges.find(|&(x0, x1)| x.0 >= x0 - size && x.1 <= x1 + size)
+}
+
+/// Cut the rows that two columns of text share, and return the runs that
+/// wrote them, with the left and right edges of each column in the run: one
+/// that goes down the right column can go on down the left one, under a table.
+///
+/// The stream writes one column to its foot and goes back up for the other,
+/// but goes from cell to cell along a table row. A table can also be written
+/// column by column: its lines end where the cell does, while a line of prose
+/// ends because the next word does not fit.
+///
+/// Failure modes, stated: columns that share fewer than ten rows, or that the
+/// stream writes row by row across the page, stay joined. Columns written out
+/// of order read in that order. A borderless table of full-width prose can
+/// still look like two columns.
+fn split_columns(rows: &mut Vec<Vec<&PdfChar>>, runs: &[u32], height: f32) -> Columns {
+    let mut above = vec![f32::MAX; runs.len() + 1];
+    let mut pieces: Vec<Vec<Piece>> = Vec::with_capacity(rows.len());
+    for row in rows.iter() {
+        let mut line: Vec<Piece> = Vec::new();
+        for (start, c) in row.iter().enumerate() {
+            if c.cp.is_whitespace() {
+                continue;
+            }
+            let run = run_of(runs, c.order);
+            match line.last_mut() {
+                Some(p) if p.run == run => {
+                    p.gap = p.gap.max(c.x0 - p.x1);
+                    p.x1 = p.x1.max(c.x1);
+                    if !p.has_letters {
+                        p.has_letters = c.cp.is_alphabetic();
+                    }
                 }
+                _ => line.push(Piece {
+                    run,
+                    start,
+                    x0: c.x0,
+                    x1: c.x1,
+                    size: c.size,
+                    gap: 0.0,
+                    above: above[run],
+                    has_letters: c.cp.is_alphabetic(),
+                }),
+            }
+        }
+        for p in &line {
+            // A line with a wide gap is a row of cells: nothing flows from it.
+            above[p.run] = if p.gap < 1.5 * p.size { p.x1 } else { f32::MIN };
+        }
+        pieces.push(line);
+    }
+    let gutter = |w: &[Piece]| w[1].x0 - w[0].x1 >= 0.7 * w[0].size;
+    let mut pairs: BTreeMap<(usize, usize), [Vec<&Piece>; 2]> = BTreeMap::new();
+    for w in pieces.iter().flat_map(|line| line.windows(2)) {
+        if gutter(w) {
+            let [left, right] = pairs.entry((w[0].run, w[1].run)).or_default();
+            left.push(&w[0]);
+            right.push(&w[1]);
+        }
+    }
+    // Ten lines or more, wider than a cell, most of them after a full line.
+    let is_prose = |side: &Vec<&Piece>| {
+        if side.len() < 10 || side.iter().filter(|p| p.has_letters).count() * 2 < side.len() {
+            return false;
+        }
+        let edge = side.iter().fold(f32::MIN, |x, p| x.max(p.x1));
+        let width: f32 = side.iter().map(|p| (p.x1 - p.x0) / p.size).sum();
+        let room = side.iter().filter(|p| edge - p.above >= 3.0 * p.size);
+        width >= 12.0 * side.len() as f32 && room.count() * 2 < side.len()
+    };
+    pairs.retain(|_, sides| sides.iter().all(is_prose));
+    if pairs.is_empty() {
+        return Columns::new();
+    }
+    let mut columns = Columns::new();
+    for side in pairs.values().flatten() {
+        let edges = side.iter().fold((f32::MAX, f32::MIN), |(x0, x1), p| {
+            (x0.min(p.x0), x1.max(p.x1))
+        });
+        columns.entry(side[0].run).or_default().push(edges);
+    }
+    // One piece lies in its column, and the other past the edge of it.
+    let apart = |p: &Piece, o: &Piece| {
+        column_of(&columns, p.run, (p.x0, p.x1), p.size)
+            .is_some_and(|(x0, x1)| o.x1 <= x0 || o.x0 >= x1)
+    };
+    let has_letters = |part: &[&PdfChar]| part.iter().any(|c| c.cp.is_alphabetic());
+    let mut cut = Vec::new();
+    for (row, line) in rows.iter_mut().zip(&pieces) {
+        for w in line.windows(2).rev() {
+            let (left, right) = row.split_at(w[1].start);
+            // At the head and foot of the page, half a running head no longer
+            // repeats, and a number alone reads as the number of the page.
+            let splits = if left[0].y1 > height * 0.10 && left[0].y0 < height * 0.92 {
+                apart(&w[0], &w[1]) || apart(&w[1], &w[0])
+            } else {
+                pairs.contains_key(&(w[0].run, w[1].run)) && has_letters(left) && has_letters(right)
+            };
+            if gutter(w) && splits {
+                cut.push(row.split_off(w[1].start));
             }
         }
     }
-    out
+    rows.append(&mut cut);
+    columns
 }
 
 /// Split a cluster into at most two sub-clusters by size proximity
@@ -308,33 +487,32 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
     // a font-size fraction alone splits numbers and citations apart
     // ("[1 8]", "41 .8") in LaTeX-set PDFs, where a kern gap inside a
     // token is wider than 0.16 em.
-    let dominant_size = {
-        let mut votes: Vec<(u32, f32, usize)> = Vec::new();
-        for c in &reals {
-            let q = (c.size * 4.0).round() as u32;
-            match votes.iter_mut().find(|(v, _, _)| *v == q) {
-                Some(e) => e.2 += 1,
-                None => votes.push((q, c.size, 1)),
-            }
+    let mut size_count: Vec<(u32, f32, usize)> = Vec::new();
+    for c in &reals {
+        let q = (c.size * 4.0).round() as u32;
+        match size_count.iter_mut().find(|(v, _, _)| *v == q) {
+            Some(e) => e.2 += 1,
+            None => size_count.push((q, c.size, 1)),
         }
-        votes
-            .into_iter()
-            .max_by_key(|(_, _, n)| *n)
-            .map(|(_, s, _)| s)
-    };
+    }
+    let dominant_size = size_count
+        .iter()
+        .max_by_key(|(_, _, n)| *n)
+        .map(|(_, s, _)| *s);
     let space_gap = dominant_size.map(|s| word_space_threshold(&g, s));
 
     // Decoration-space x-positions within this line (Chromium prints
     // these at font-run boundaries; used as break evidence for small
     // Latin gaps such as word-boundaries it inserted spacing at).
-    let decor_spaces: Vec<f32> = cluster
+    let mut decor_spaces: Vec<f32> = cluster
         .iter()
         .filter(|c| c.cp == ' ')
         .map(|c| (c.x0 + c.x1) * 0.5)
+        .filter(|x| x.is_finite())
         .collect();
+    decor_spaces.sort_unstable_by(f32::total_cmp);
 
     // Dominant stats by glyph count.
-    let mut size_count: Vec<(u32, f32, usize)> = Vec::new(); // quantized size → count
     let mut weight_votes: Vec<(i32, usize)> = Vec::new();
     let mut font_votes: Vec<(u16, usize)> = Vec::new();
     let mut mono_glyphs = 0usize;
@@ -379,14 +557,19 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
             let pair_cjk = is_han_kana(prev_cp) && is_han_kana(c.cp);
             let pair_deva = is_devanagari(prev_cp) && is_devanagari(c.cp);
             let mix_cjk = is_han_kana(prev_cp) || is_han_kana(c.cp);
+            // The gap's left edge never moves backwards. Skip decorations
+            // to its left without scanning the whole line per glyph.
+            let from = decor_spaces.partition_point(|&sx| sx <= prev_spacing_x1 - 0.5);
             let decor = decor_spaces
-                .iter()
-                .any(|&sx| sx > prev_spacing_x1 - 0.5 && sx < c.spacing_x().0 + 0.5);
-            // A real space glyph reaching this position is a hard break.
-            let real_space = prev_cp == ' ' && space_width_real(reals[i - 1]);
-            let break_here = if real_space {
-                // Loose bounds can touch after an actual space. Its
-                // advance still separates words and their table geometry.
+                .get(from)
+                .is_some_and(|&sx| sx < c.spacing_x().0 + 0.5);
+            // Close the word BEFORE a space so the geometry measures
+            // just the word. Normalization alone loses all but its last
+            // token when a table cell contains a non-breaking space.
+            // If glyphs touch within each cell (as in OCR), the only
+            // measurable gap is the gutter. It cannot set its own threshold.
+            let gutter = c.ocr && gap > prev_size.max(c.size);
+            let break_here = if word_space(c.cp) || gutter {
                 true
             } else if pair_cjk {
                 false
@@ -413,11 +596,6 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
         }
         glyph_count += 1;
 
-        let qs = (c.size * 4.0).round() as u32; // quarter-point buckets
-        match size_count.iter_mut().find(|(q, _, _)| *q == qs) {
-            Some(e) => e.2 += 1,
-            None => size_count.push((qs, c.size, 1)),
-        }
         match weight_votes.iter_mut().find(|(w, _)| *w == c.weight) {
             Some(e) => e.1 += 1,
             None => weight_votes.push((c.weight, 1)),
@@ -435,7 +613,7 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
 
         let before = text.len();
         normalize_glyph(c.cp, &mut text);
-        if word_x0.is_nan() && before < text.len() && text.len() > before && !text.ends_with(' ') {
+        if word_x0.is_nan() && before < text.len() && !text.ends_with(' ') {
             word_x0 = c.x0;
         }
         prev_x1 = c.x1.max(prev_x1);
@@ -488,6 +666,7 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
         mono: mono_glyphs * 2 >= glyph_count.max(1),
         font: font_votes.first().map(|(f, _)| *f).unwrap_or(0),
         order: reals.first().map(|c| c.order).unwrap_or(0),
+        hyphen: reals.last().filter(|c| c.cp == '\u{2}').map(|c| c.order),
         page: page_index,
         text,
         words,
@@ -495,6 +674,73 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
         y0: ly0,
         x1: lx1,
         y1: ly1,
+    }
+}
+
+/// Keep [`Line::hyphen`] only where the next line finishes the split word.
+///
+/// PDFium reports the hyphen of "defer-ence" and the one of "well-known" as
+/// the same U+0002. The document is the evidence: elsewhere it prints the
+/// word whole, and never with the hyphen.
+///
+/// Failure modes: "re-" / "sign" becomes "resign" in a document that prints
+/// "resign" and never "re-sign". A word stays split when the document never
+/// prints it whole, or splits it across two blocks or table cells.
+pub fn confirm_hyphens(pages: &mut [Vec<Line>]) {
+    if !pages.iter().flatten().any(|line| line.hyphen.is_some()) {
+        return;
+    }
+    let edge = |c: char| !c.is_alphabetic();
+    // Treat printed hyphens and nonbreaking hyphens as ASCII "-" only
+    // when checking the evidence. Leave the extracted text intact.
+    let words: HashSet<String> = pages
+        .iter()
+        .flatten()
+        .flat_map(|l| l.text.split(' '))
+        .map(|w| {
+            let w = w.trim_matches(edge).to_lowercase();
+            if w.contains(['\u{2010}', '\u{2011}']) {
+                w.replace(['\u{2010}', '\u{2011}'], "-")
+            } else {
+                w
+            }
+        })
+        .collect();
+    let hyphenated: Vec<_> = words.iter().filter(|w| w.contains('-')).collect();
+    // The same word can break dozens of times in a long document.
+    let mut decisions = HashMap::new();
+    for lines in pages {
+        for i in 0..lines.len() {
+            let Some(hyphen) = lines[i].hyphen else {
+                continue;
+            };
+            let finished = lines.get(i + 1).is_some_and(|next| {
+                let left = lines[i].text.rsplit(' ').next().unwrap_or_default();
+                let left = left.trim_start_matches(edge);
+                let right = next.text.split(' ').next().unwrap_or_default();
+                let right = right.trim_end_matches(edge);
+                // The next line can belong to another column: the rest of
+                // the word follows its hyphen in the stream. After "UN-", "e-"
+                // or a superscript, the hyphen does not split a word.
+                if hyphen.checked_add(1) != Some(next.order)
+                    || left.chars().nth(1).is_none()
+                    || !left.ends_with(char::is_lowercase)
+                    || !right.starts_with(char::is_lowercase)
+                {
+                    return false;
+                }
+                // Keep the break position distinct in multi-hyphen words.
+                let parts = (left.to_lowercase(), right.to_lowercase());
+                *decisions.entry(parts).or_insert_with_key(|(left, right)| {
+                    let split = format!("{left}-{right}");
+                    words.contains(&format!("{left}{right}"))
+                        && !hyphenated.iter().any(|w| w.contains(&split))
+                })
+            });
+            if !finished {
+                lines[i].hyphen = None;
+            }
+        }
     }
 }
 
@@ -668,7 +914,7 @@ fn small_ink(cp: char) -> bool {
 }
 
 /// Han + Kana + fullwidth CJK forms (no word spaces in these scripts).
-fn is_han_kana(cp: char) -> bool {
+pub(super) fn is_han_kana(cp: char) -> bool {
     let c = cp as u32;
     matches!(c,
         0x2E80..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF

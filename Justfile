@@ -106,6 +106,10 @@ win-check-full:
     @{{worker}}just _win-check-full
 
 _win-check-full: _win-check-prereqs
+    V8_VER="$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')" && \
+    printf '!<arch>\n' > /tmp/donsetch-empty-v8.a && \
+    RUSTY_V8_SRC_BINDING_URL="https://github.com/denoland/rusty_v8/releases/download/v${V8_VER}/src_binding_release_x86_64-pc-windows-msvc.rs" \
+    RUSTY_V8_ARCHIVE="/tmp/donsetch-empty-v8.a" \
     ASM_NASM="{{justfile_directory()}}/scripts/nasm-no-pthread.sh" \
     BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="-I$(x86_64-w64-mingw32-gcc -print-file-name=include) -D__CLANG_MAX_ALIGN_T_DEFINED" \
     CMAKE_TOOLCHAIN_FILE="{{justfile_directory()}}/scripts/mingw-cross-toolchain.cmake" \
@@ -119,6 +123,10 @@ win-check-core:
     @{{worker}}just _win-check-core
 
 _win-check-core: _win-check-prereqs
+    V8_VER="$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')" && \
+    printf '!<arch>\n' > /tmp/donsetch-empty-v8.a && \
+    RUSTY_V8_SRC_BINDING_URL="https://github.com/denoland/rusty_v8/releases/download/v${V8_VER}/src_binding_release_x86_64-pc-windows-msvc.rs" \
+    RUSTY_V8_ARCHIVE="/tmp/donsetch-empty-v8.a" \
     ASM_NASM="{{justfile_directory()}}/scripts/nasm-no-pthread.sh" \
     BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="-I$(x86_64-w64-mingw32-gcc -print-file-name=include) -D__CLANG_MAX_ALIGN_T_DEFINED" \
     CMAKE_TOOLCHAIN_FILE="{{justfile_directory()}}/scripts/mingw-cross-toolchain.cmake" \
@@ -280,7 +288,11 @@ _fuzz target:
 ship version:
     @python3 scripts/ship.py {{quote(version)}}
 
-# Verify GitHub provenance, signed tag, SBOM, archive and file digests.
+# Verify the signed first publication, including any Mac builds ready at launch.
+verify-primary tag:
+    python3 scripts/release_assets.py primary {{quote(tag)}}
+
+# Verify all five archives, including any Mac builds published later.
 verify-release tag:
     python3 scripts/release_assets.py verify {{quote(tag)}}
 
@@ -292,6 +304,6 @@ recover-npm tag run_id:
 compare-release tag platform:
     python3 scripts/release_assets.py repack {{quote(tag)}} {{quote(platform)}}
 
-# One snapshot of this commit's jobs, failures and published versions.
-runs:
-    @python3 scripts/runs.py
+# One snapshot of jobs and publications for this commit or a fetched release tag.
+runs tag="":
+    @python3 scripts/runs.py {{quote(tag)}}

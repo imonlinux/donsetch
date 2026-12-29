@@ -1,5 +1,127 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `web_fetch` now accepts `"true"` and `"false"` for `links` from MCP clients that send booleans as strings (#549, thanks to Marco Giamberduca, @MarcoG57).
+- Fixed a case where `web_fetch` treated a tracking iframe inside `<noscript>` as page text and marked Gemini API docs as complete. Browser fallback can now retrieve the missing documentation (#550, thanks to Marco Giamberduca, @MarcoG57).
+- MCP tools now list accepted parameter names when a call uses an unknown name and show the expected type or size limit when a value is invalid (#551, thanks to Marco Giamberduca, @MarcoG57).
+
+## [5.9.1] - 2026-12-29
+
+### Fixed
+
+- **Fetch synthesis, hydration, replay & wire reliability:**
+  - Refused untitled records made mostly of identifiers, boolean config blobs, HTTP 200 GraphQL/REST error payloads, and UUID/ID-only scaffolding arrays when building pages from API replies or inline state, letting pages such as X escalate cleanly to the browser instead of serving raw identifiers (#548, thanks to Marco Giamberduca, @MarcoG57).
+  - Hardened transcript fusion and HTML fragment replay: kept the highest-scoring section, refused wall/login/outage fragments and full-page HTML replays, recognized single-quoted `type='password'` login gates, and preserved technical docs parameter tables while still stripping WAF quota dumps.
+  - Preserved RFC 6265 cookies across `http` → `https`, apex → `www`, and same-site subdomain redirect hops without leaking host-only or cross-site cookies, rejected `__Secure-`/`__Host-` cookies from plain HTTP hops, guarded negative/extreme `Cache-Control: max-age` and `Age` headers against overflow, replaced remaining raw `eprintln!` calls in `donsetch-fetch` (enforced via `clippy::print_stderr = "deny"`), made `document_text_len` iterative while reusing the parsed DOM, and cancelled in-flight V8 prefetch transfers on early exit without allocating an extra Tokio runtime.
+- **Browser tier & bypass cache:**
+  - Preserved live post-wait HTTP error statuses (`403`, `404`, `429`, `502`, `503`) from browser snapshots instead of rewriting error pages to `200 ContentOk` and caching them.
+  - Separated `see` and `eval` artifact parsing so spilled previews or inline HTML text cannot shadow inline DOM output or delete Chrome profile or lane-management files (`proxy.stamp`, `last-used`, `profile/`).
+  - Made persistent `bladebro mcp` lanes cancel-safe so cancelled, timed-out, or desynchronized exchanges cleanly tear down and respawn the worker instead of serving stale replies.
+  - Made bypass cache timestamp refreshes and writes atomic so concurrent readers cannot observe truncated JSON files and fire duplicate requests.
+- **PDF layout & OCR:**
+  - Fixed connected-component extraction in pixel-fused PDF layout (`InkMask::components`) so multi-row visual blocks preserve their full vertical bounds and exact pixel area instead of collapsing to 1-pixel height with double-counted area.
+  - Fixed automatic OCR script selection to pick the highest-confidence non-empty recognizer (`en`, `zh`, `deva`) instead of unconditionally locking low-confidence Devanagari output.
+- **Extraction & MCP `web_fetch`:**
+  - Matched `<number> <magnitude> <currency>` phrases bidirectionally in `must_contain` and `focus` (e.g. `15 million euros`, `500k USD`, `15M€`, `2 billion dollars`) without letting adjacent amounts consume the next currency symbol.
+  - Made `tier2="force"` bypass YouTube, search-prewarm, Reddit-expand, and browser render caches, and stopped `since_last` and explicit `lang` fetches from serving stale search-prewarm bodies.
+  - Kept change banners and `changed`/`changed_sections` metadata out of `must_contain` probes and resumed (`offset > 0`) pagination chunks.
+  - Marked truncated Hacker News threads (>150 comments) and RSS/Atom/JSON feeds (>60 items) as partial so missing `must_contain` phrases stay `unverified` instead of false `no_match`, and stripped `<script>`/`<style>` subtrees inside CDATA feed descriptions.
+- **Search, crawl & interactive TUI:**
+  - Fixed search ledger token leaks across budget-capped, deferred wave-2, cached, late, and env-proxied lanes, and stopped persisting transient in-flight `reserved` counts to disk.
+  - Budgeted all physical requests for cold `parallel-mcp` handshakes (3 requests) and expired-session retries so concurrent search lanes do not fail with unexpected `budget-skipped` errors.
+  - Fixed `crawl diff` to verify scope filters, `max_pages` coverage, and sitemap `<lastmod>` trustworthiness before short-circuiting as unchanged.
+  - Kept hosts whose crawl seed required Tier-2 browser recovery on single-flight pacing instead of bursting concurrent direct HTTP requests into a bot wall, and decayed persisted crawl governor penalty boxes by file age without resetting untouched host ages on save.
+  - Stopped `relative_window` from mapping forward-looking queries (`next 3 days`) to past news windows or overflowing on large numbers; matched search definition/download cues on whole words so `undefined` does not disable dictionary penalties; excluded locally `paced` engines from failing in `search --doctor`; made RSS/news XML entity decoding linear-time and tag/namespace parsing exact (including XML-namespaced sitemaps and 7-hash Markdown lines); and ignored unrecognized ANSI escape sequences in the settings TUI instead of mapping them to `Esc`.
+
+## [5.9.0] - 2026-12-28
+
+### Fixed
+
+- Removed Windows PE heuristics that triggered antivirus Trojan false positives (#547): replaced undocumented `NtResumeProcess` and suspended child spawns with documented Win32 `PROC_THREAD_ATTRIBUTE_JOB_LIST` and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` startup attributes, switched browser profile seeding from a credential-database denylist to a strict safe-file allowlist, and embedded full `VS_VERSION_INFO`, an `asInvoker` `RT_MANIFEST`, and ASLR/DEP flags directly in `donsetch.exe` (verified by release PE gates). The npm launcher now shows a SHA-256 verification hint when Windows security software blocks `donsetch.exe`.
+- Replaced the temporary single-command Windows browser workaround with persistent warm `bladebro mcp` lanes over WebSocket CDP. Windows now has full parity with Linux and macOS for warm browser reuse, passive CDP network sensing, `MinedContract` replay harvesting, CDP cookie extraction, `nav_events` page-ownership checks, tab parking, and warm Pass-2 reloads.
+- Improved keyless search accuracy on current-state, exact-error, and specific technical queries: extracted lead dates from snippets, ranked fresher sources higher on current-state queries (`current`, `latest`, `earnings`, `release date`, `best price`, recent years) with a 5-minute cache TTL, enforced quoted error phrases and explicit exit/error codes across both fusion and learned ranking, skipped `site:docs.<tool>` rewrites on diagnostic error queries, and suppressed bare homepages, bilingual dictionary hits, and `/downloads` portals on specific multi-term queries.
+- Preserved fenced code blocks, Markdown tables, and blockquotes in documentation sites handled by the docs-outline adapter (MkDocs, Docusaurus, Sphinx, Antora), fixing flattened code examples on sites such as HTTPX and uv. Crawl digests now omit repeated site-outline link sidebars and deduplicate repeated link-only navigation lists so more digest budget goes to actual code and prose.
+
+### Dependencies
+
+- Updated bundled and auto-installed Bladebro from 4.9.1 to 4.11.0 across all five release platforms.
+
+## [5.8.7] - 2026-12-27
+
+### Fixed
+
+- Proxies that require the CONNECT hostname to match the TLS server name can now resolve destinations. Enable `proxy.remote_dns` only when all selected proxies block private DNS answers. Local IP checks remain the default (#546, thanks to @asychev).
+- Local proxies named `localhost` can relay public pages with private access disabled. Turning off environment proxies also ignores ambient `NO_PROXY`.
+- Browser tunnels and checks for saved cookies and replay requests respect the configured proxy. Switching DNS modes separates cached pages and connections.
+- `doctor` and fetch errors distinguish an interrupted tunnel from certificate verification failures. Rejected proxy URLs no longer print credentials.
+- `proxy check` verifies HTTPS and a valid exit IP, includes configured pool entries and checks the HTTPS forward proxy when the pool is empty. CONNECT failures report the HTTP status and oversized proxy headers are rejected.
+
+## [5.8.6] - 2026-12-26
+
+### Fixed
+
+- PDF columns with aligned lines now read one column at a time. Phrase checks can find sentences that previously mixed text from both columns (#545, thanks to Marco Giamberduca, @MarcoG57).
+- Vertical Japanese text written with upright characters reads down the right column first and keeps sideways numbers.
+- PDF tables keep long numeric IDs paired, separate widely spaced cells in scans and use drawn borders to keep wrapped text in its row.
+- PDF reads preserve sign-in instructions and tables of field names. Phrase checks ignore the source URL, file metadata and reader notices.
+- A PDF page over the character limit now makes the read partial. Later pages remain readable, and a missing phrase stays unverified.
+
+### Performance
+
+- Full reads reuse the document in memory. PDF pages skip unnecessary column detection and searches for split words.
+
+### Releases
+
+- Pull requests no longer wait for a Mac. Linux, Windows, npm and container releases can ship while Mac runners are queued. Late Mac downloads use separately verified checksums tied to the same release commit.
+- On macOS, an updater older than 5.8.6 can miss a delayed download. Once the archive is available, upgrade with `npm install -g donsetch@latest` or update the Hermes plugin.
+
+### Dependencies
+
+- Updated httpdate to 1.0.4, tar to 0.4.47, psl to 2.1.282 and deno_core to 0.415.0 (#543, #544).
+
+## [5.8.5] - 2026-12-25
+
+### Fixed
+
+- Restored automatic npm publishing through GitHub Actions using npm trusted publishing. The release guide includes a check for publishing access that runs without uploading a package.
+
+## [5.8.4] - 2026-12-25
+
+### Fixed
+
+- PDF reads can rejoin words split across lines in paragraphs and lists when the document also prints the whole word (#537, thanks @MarcoG57). A competing hyphenated spelling, including one with a nonbreaking hyphen, keeps the reader from joining the parts.
+- Search keeps `site:`, `filetype:` and `intitle:` inside quoted phrases and exclusions. A search under `site:example.org/docs` no longer includes `/docs-old`. An explicit `www.` applies before ranking as well as after it.
+- Searches with different site filters keep separate cached results even when an engine receives the same keywords. Combining cached sources no longer restarts the freshness window for their snippets.
+
+### Dependencies
+
+- Updated zip to 9.10.0, Tokio to 1.55.0, Brotli to 9.1.6, libc to 0.2.192 and rustls to 0.23.49 (#538–#542).
+
+## [5.8.3] - 2026-12-25
+
+### Fixed
+
+- PDF lists keep their printed numbers and letters, including legal clauses that start midway through a sequence (#536, thanks @MarcoG57). Wrapped items stop at headings. Tables keep word and column boundaries, and forms identify the selected option.
+- HTML lists respect starting numbers, reversed order, nested counters and item overrides. Hidden text stays out of code, links and list items.
+- Phrase checks distinguish tiny prices from zero. Missing text on an incomplete read stays unverified. Change reports catch renamed, moved and repeated headings and avoid comparing a saved fragment as a whole page.
+- Search keeps descriptions with their own results, preserves publisher URLs and distinguishes quoted code symbols and excluded words.
+- Crawls retain pages with matching introductions, repeated steps and late page handles. Redirects keep the right page and topic. Resuming a saved job no longer skips requests that were still in flight.
+
+### Performance
+
+- PDF layout reuses word positions and narrows table lookups. Fetch compares sections once and avoids copying the full page for each view. Search clips long snippets without building a character array.
+
+## [5.8.2] - 2026-12-24
+
+### Fixed
+
+- Fetch keeps inline warnings and notes in articles and documentation. Phrase checks find the export instructions on Evoliz and all three callouts in Astro’s environment variables guide (#534).
+- Forum reads include posts, replies and short thread titles on pages such as Proxmox. A cookie panel alone no longer counts as a successful read, including in browser mode (#535).
+- Short pages keep their own text without pulling in hidden notices, ads or sidebar links. Troubleshooting guides and incident reports can quote errors without being mistaken for an outage.
+
 ## [5.8.1] - 2026-12-23
 
 ### Fixed

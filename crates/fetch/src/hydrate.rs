@@ -385,6 +385,10 @@ fn is_unhydrated_next_data(raw: &str) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return false;
     };
+    is_unhydrated_next_data_value(&val)
+}
+
+fn is_unhydrated_next_data_value(val: &Value) -> bool {
     let Some(page_props) = val
         .get("props")
         .and_then(|p| p.get("pageProps"))
@@ -408,18 +412,95 @@ fn is_unhydrated_next_data(raw: &str) -> bool {
     saw_null
 }
 
-/// `<main>`, `<article>` or `role=main`: always content, wherever it stands.
-fn is_content_landmark(el: &scraper::node::Element) -> bool {
-    matches!(el.name(), "main" | "article") || el.attr("role") == Some("main")
+/// An explicit document or article region takes priority over layout names.
+pub fn is_content_landmark(el: &scraper::node::Element) -> bool {
+    matches!(el.name(), "main" | "article")
+        || el.attr("role").is_some_and(|r| {
+            r.trim().eq_ignore_ascii_case("main") || r.trim().eq_ignore_ascii_case("article")
+        })
 }
 
-/// Frame chrome by the page author's own declaration: the tag or the ARIA
-/// role, never an id or class name.
-fn is_declared_chrome(el: &scraper::node::Element) -> bool {
+/// A note or correction belongs to its article. Unlabelled asides and
+/// footers get this treatment only as direct children of an article.
+pub fn is_article_detail(
+    el: &scraper::node::Element,
+    parent: Option<&scraper::node::Element>,
+) -> bool {
+    let role = el.attr("role").unwrap_or_default().trim();
+    if role.eq_ignore_ascii_case("note") || role.eq_ignore_ascii_case("alert") {
+        return true;
+    }
+    if matches!(el.name(), "div" | "section")
+        && el.attr("class").is_some_and(|c| {
+            c.split_ascii_whitespace()
+                .any(|t| matches!(t, "admonition" | "callout" | "notecard" | "alert"))
+        })
+    {
+        return true;
+    }
+    if !matches!(el.name(), "aside" | "footer") && !role.eq_ignore_ascii_case("complementary") {
+        return false;
+    }
+    if role.is_empty()
+        && el.id().is_none()
+        && el.attr("class").is_none()
+        && el.attr("aria-label").is_none()
+        && el.attr("aria-labelledby").is_none()
+        && parent.is_some_and(|p| p.name() == "article" || p.attr("role") == Some("article"))
+    {
+        return true;
+    }
+    const MARKERS: &[&str] = &[
+        "admonition",
+        "callout",
+        "starlight-aside",
+        "notecard",
+        "note",
+        "caution",
+        "warning",
+        "tip",
+        "important",
+        "danger",
+        "info",
+    ];
+    let marked = |s: &str| MARKERS.iter().any(|m| s.eq_ignore_ascii_case(m));
+    el.attr("aria-label").is_some_and(marked) || el.classes().any(marked)
+}
+
+/// Explicit cookie controls, including XenForo's separate preferences form.
+/// A heading, article or ordinary paragraph about cookies is still content.
+pub fn is_consent_ui(el: &scraper::node::Element) -> bool {
+    if !matches!(el.name(), "div" | "li" | "form" | "aside" | "dialog") || is_content_landmark(el) {
+        return false;
+    }
+    const CONTROLS: &[&str] = &[
+        "cookie-banner",
+        "cookie-consent",
+        "cookie-notice",
+        "cookieconsent",
+        "cookieconsentconfig",
+        "notice--cookieadvanced",
+        "onetrust-banner-sdk",
+    ];
+    let control = |s: &str| CONTROLS.iter().any(|c| s.eq_ignore_ascii_case(c));
+    el.id().is_some_and(control)
+        || el
+            .attr("class")
+            .is_some_and(|c| c.split_ascii_whitespace().any(control))
+}
+
+/// Frame regions used by both the shell check and the replay content check.
+fn is_declared_chrome(
+    el: &scraper::node::Element,
+    parent: Option<&scraper::node::Element>,
+) -> bool {
     if is_content_landmark(el) {
         return false;
     }
-    if matches!(el.name(), "nav" | "footer" | "aside" | "dialog" | "header") {
+    if matches!(el.name(), "nav" | "dialog" | "header") || is_consent_ui(el) {
+        return true;
+    }
+    if matches!(el.name(), "aside" | "footer") && !is_article_detail(el, parent) {
         return true;
     }
     if let Some(role) = el.attr("role") {
@@ -429,13 +510,14 @@ fn is_declared_chrome(el: &scraper::node::Element) -> bool {
             "navigation"
                 | "banner"
                 | "contentinfo"
-                | "complementary"
+                | "dialog"
+                | "alertdialog"
                 | "menubar"
                 | "menu"
                 | "search"
                 | "toolbar"
-                | "alert"
-        ) {
+        ) || (r == "complementary" && !is_article_detail(el, parent))
+        {
             return true;
         }
     }
@@ -443,11 +525,11 @@ fn is_declared_chrome(el: &scraper::node::Element) -> bool {
 }
 
 /// Frame chrome by declaration, or by a common id or class name.
-fn is_chrome_element(el: &scraper::node::Element) -> bool {
+fn is_chrome_element(el: &scraper::node::Element, parent: Option<&scraper::node::Element>) -> bool {
     if is_content_landmark(el) {
         return false;
     }
-    if is_declared_chrome(el) {
+    if is_declared_chrome(el, parent) {
         return true;
     }
     let id = el.attr("id").unwrap_or_default().to_ascii_lowercase();
@@ -464,8 +546,6 @@ fn is_chrome_element(el: &scraper::node::Element) -> bool {
                 | "site-header"
                 | "site-footer"
                 | "footer"
-                | "cookie-banner"
-                | "cookie-consent"
                 | "gdpr"
                 | "breadcrumb"
                 | "breadcrumbs"
@@ -612,7 +692,7 @@ pub(crate) fn text_regions(node: ego_tree::NodeRef<'_, Node>) -> TextRegions {
                             Region::Synthesized
                         } else if is_content_landmark(el) {
                             Region::Landmark
-                        } else if is_declared_chrome(el) && !own_banner {
+                        } else if is_declared_chrome(el, node.value().as_element()) && !own_banner {
                             Region::Chrome
                         } else {
                             region
@@ -657,12 +737,10 @@ fn walk_body(node: ego_tree::NodeRef<'_, Node>, in_chrome: bool, out: &mut Shell
                         out.empty_mount_root = true;
                     }
                 }
-                let is_main_landmark =
-                    matches!(tag, "main" | "article") || el.attr("role") == Some("main");
-                let child_chrome = if is_main_landmark {
+                let child_chrome = if is_content_landmark(el) {
                     false
                 } else {
-                    in_chrome || is_chrome_element(el)
+                    in_chrome || is_chrome_element(el, node.value().as_element())
                 };
                 if !child_chrome {
                     // An image grid's content is its labels: a launch calendar
@@ -1021,6 +1099,12 @@ const NOISE_COLLECTION_KEYS: &[&str] = &[
     "megamenu",
     "sitemap",
     "sitelinks",
+    "consent",
+    "cookies",
+    "analytics",
+    "telemetry",
+    "tracking",
+    "errors",
 ];
 
 fn is_noise_path(path: &[String]) -> bool {
@@ -1030,7 +1114,7 @@ fn is_noise_path(path: &[String]) -> bool {
     })
 }
 
-type CollectionRow = (String, String, Option<String>);
+type CollectionRow = (String, String, Option<String>, bool);
 
 fn render_inline_candidate(
     source_name: &str,
@@ -1044,7 +1128,7 @@ fn render_inline_candidate(
             .get("props")
             .and_then(|p| p.get("pageProps"))
             .and_then(Value::as_object)?;
-        if props.is_empty() || props.values().all(Value::is_null) {
+        if props.is_empty() || is_unhydrated_next_data_value(value) {
             return None;
         }
     }
@@ -1065,19 +1149,20 @@ fn render_inline_candidate(
         if rows.len() < 3 {
             continue;
         }
-        // A menu is a list of labels; a page's rows point somewhere or say
-        // something. A collection whose rows are bare names is the site's
-        // navigation shipped as JSON, and materializing it hides the page.
+        // A menu or UUID-only config list is a list of labels; a page's rows
+        // carry an explicit link or descriptive detail. Synthesizing a fallback
+        // child URL from `id` must not turn bare `{id, name}` config records
+        // into an informative collection.
         let informative = rows
             .iter()
-            .filter(|(_, detail, url)| url.is_some() || !detail.is_empty())
+            .filter(|(_, detail, _, explicit_url)| *explicit_url || !detail.is_empty())
             .count();
         if informative * 2 < rows.len() {
             continue;
         }
         let total_chars: usize = rows
             .iter()
-            .map(|(t, d, _)| t.chars().count() + d.chars().count())
+            .map(|(t, d, _, _)| t.chars().count() + d.chars().count())
             .sum();
         if total_chars < 90 {
             continue;
@@ -1133,7 +1218,7 @@ fn render_inline_candidate(
             body_html.push_str(&format!("<h1>{}</h1>\n<ul>\n", escape_html(&heading)));
             let mut sample = Vec::new();
             let mut sample_urls = Vec::new();
-            for (title, detail, url) in &rows {
+            for (title, detail, url, _) in &rows {
                 if sample.len() < 5 {
                     sample.push(title.clone());
                 }
@@ -1427,21 +1512,28 @@ fn extract_collection_rows(elements: &[Value], page_url: &str) -> Vec<Collection
             }
         }
 
-        let item_url = URL_KEYS
+        let explicit_url = URL_KEYS
             .iter()
             .find_map(|k| obj.get(*k).and_then(Value::as_str))
             .and_then(|raw| resolve_item_url(raw, page_url))
-            .or_else(|| {
-                // Common SPA pattern (e.g., Ashby job postings): each item has UUID `id`
-                // and mounts directly under `<page_url>/<id>`.
-                obj.get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| looks_like_route_id(id))
-                    .and_then(|id| join_child_segment(page_url, id))
-            })
             .filter(|u| seen_urls.insert(u.clone()));
+        let has_explicit_url = explicit_url.is_some();
+        let item_url = explicit_url.or_else(|| {
+            // Common SPA pattern (e.g., Ashby job postings): each item has UUID `id`
+            // and mounts directly under `<page_url>/<id>`.
+            obj.get("id")
+                .and_then(Value::as_str)
+                .filter(|id| looks_like_route_id(id))
+                .and_then(|id| join_child_segment(page_url, id))
+                .filter(|u| seen_urls.insert(u.clone()))
+        });
 
-        out.push((title.to_string(), details.join(" · "), item_url));
+        out.push((
+            title.to_string(),
+            details.join(" · "),
+            item_url,
+            has_explicit_url,
+        ));
     }
     out
 }
@@ -1588,6 +1680,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn callouts_contribute_to_the_content_contract_but_consent_and_sidebars_do_not() {
+        let doc = Html::parse_document(
+            r#"<main><div role="alert">Read</div><aside class="starlight-aside">this</aside>
+            <aside role="note">note</aside><aside>Related pages</aside>
+            <div role="alert" class="cookie-banner">Accept cookies</div>
+            <form id="cookieConsentConfig">Required cookies</form></main>"#,
+        );
+        assert_eq!(content_text_chars(&doc), 12);
+        let regions = text_regions(*doc.root_element());
+        assert_eq!(
+            regions.main.split_whitespace().collect::<String>(),
+            "Readthisnote"
+        );
+        assert!(regions.chrome.contains("Related pages"));
+        assert!(regions.chrome.contains("Required cookies"));
+    }
+
+    #[test]
     fn static_html_without_app_scripts_is_never_a_shell() {
         let short_static = "<html><head><title>Example Domain</title></head><body><h1>Example Domain</h1><p>This domain is for use in illustrative examples.</p></body></html>";
         let verdict = assess_html_shell(short_static, "https://example.com/");
@@ -1720,5 +1830,40 @@ mod tests {
         assert!(!is_telemetry_url(
             "https://media.licdn.com/dms/image/v2/photo"
         ));
+    }
+
+    #[test]
+    fn inline_materializer_rejects_unhydrated_next_data_with_booleans_and_uuid_only_config_lists() {
+        // Unhydrated __NEXT_DATA__ carrying boolean flags alongside null initialResult
+        // must be skipped even if other top-level Next.js fields contain object arrays.
+        let unhydrated_next = r#"<!doctype html><html><head><title>App</title></head><body>
+            <div id="__next"></div>
+            <script id="__NEXT_DATA__" type="application/json">{
+                "props":{"pageProps":{"initialResult":null,"isMobile":false}},
+                "runtimeLists":[{"title":"Link One","url":"/one","description":"Side menu link one"},
+                                {"title":"Link Two","url":"/two","description":"Side menu link two"},
+                                {"title":"Link Three","url":"/three","description":"Side menu link three"}]
+            }</script>
+        </body></html>"#;
+        assert!(
+            materialize_inline_state(unhydrated_next, "https://app.test/pkg/react").is_none(),
+            "unhydrated __NEXT_DATA__ with boolean flags must not materialize"
+        );
+
+        // Bare {id, name} UUID config list without explicit URLs or details must not
+        // self-qualify as informative content through synthesized child route IDs.
+        let uuid_config = r#"<!doctype html><html><head><title>App</title></head><body>
+            <div id="root"></div>
+            <script>window.__INITIAL_STATE__ = {"catalog":[
+                {"id":"11111111-2222-3333-4444-555555555551","name":"Experiment Alpha Variant"},
+                {"id":"11111111-2222-3333-4444-555555555552","name":"Experiment Beta Variant"},
+                {"id":"11111111-2222-3333-4444-555555555553","name":"Experiment Gamma Variant"},
+                {"id":"11111111-2222-3333-4444-555555555554","name":"Experiment Delta Variant"}
+            ]};</script>
+        </body></html>"#;
+        assert!(
+            materialize_inline_state(uuid_config, "https://app.test/page").is_none(),
+            "bare UUID+name list without details or explicit URLs must not materialize"
+        );
     }
 }

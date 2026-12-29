@@ -20,6 +20,8 @@ donsetch fetch https://example.com/pricing --must-contain "free tier" --must-con
 
 Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, plain text, and site adapters (Reddit, GitHub, Stack Exchange, YouTube, Wikipedia, docs, package registries — marked `via=adapter:…`).
 
+The text searched by `must_contain` and `focus` includes visible article notes, warnings, forum posts and thread titles. A cookie panel alone cannot confirm what a page says, even with `tier2="force"`. Check `content_ok` before treating a missing phrase as evidence.
+
 | MCP argument | CLI flag | Behavior |
 |---|---|---|
 | `url` | Positional URL(s) | 1 to 12 URLs; batch calls apply the same view to each URL |
@@ -30,7 +32,7 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
 | `max_chars` | `--max-chars` | Output cap: default 16,000 single URL / 48,000 batch total |
 | `offset` | `--offset` | Resume from returned `next_offset` (character offset in rendered Markdown; keep the same view) |
 | `links` | `--links` / `--links=handles` | `urls` (`true`) keeps full URLs; `handles` emits session-local `L-` handles; default keeps anchor text only |
-| `since_last` | `--since-last` | Diff against the previous stored read (standalone view; returns full page on first read) |
+| `since_last` | `--since-last` | Compare heading names, levels, order and section text against the last read. Without a full saved baseline, a changed page comes back in place of a diff. |
 | `image_text` | `--image-text` | OCR up to 4 content images (`ocr` build required) |
 | `transcript` | `--transcript` / `--transcript=<lang>` | YouTube videos: fetch and append timestamped transcript (`true` for default/English, or BCP-47 code like `es`); off by default to save tokens, searchable by `focus`, `must_contain`, and `section` |
 | `tier2` | `--tier2` | Per-call browser render control: `auto` (default, escalate only on wall/shell), `force` (render directly in the owned browser), or `off` (stay strictly local HTTP/V8) |
@@ -42,7 +44,15 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
 
 - **Mutually exclusive views:** `must_contain`, `focus`, `toc`, and `since_last` cannot combine with one another (`section` narrows `must_contain`, `focus`, or full reads; `offset` paginates full/section reads).
 - **PDFs** are detected by content type or the `%PDF-` header. PDFium recovers text, tables and forms. Optional OCR reads scans and damaged text layers. Set [size, page and OCR limits](setup.md#configuration) in `donsetch settings fetch`.
-- **Partial PDFs** report the readable page count in `items_found` and document total in `items_total`. Pages past the cap, pages that failed to load and scans without recovered text all make a missing phrase `unverified`.
+- **Words split across PDF lines** can rejoin in paragraphs and wrapped list items. For example, `defer-` followed by `ence` becomes `deference` if the document also prints the whole word and has no competing hyphenated spelling. The reader checks that the pieces are adjacent in the PDF text stream. Ambiguous pairs such as `re-sign` and `resign` can still be misread when only one spelling appears elsewhere.
+- **PDF columns** read in the order the file writes them when two columns of prose share at least ten lines and most lines fill their column. Numeric IDs stay paired across rows. In tables with a complete grid, drawn borders can keep several lines of text in one cell.
+- **Vertical text** can read top to bottom, right column first, when most of the page uses upright Chinese or Japanese characters stacked in that order. Mixed orientations can still read out of order.
+- **PDF phrase checks** search the extracted body. The source URL, document metadata and reader notices cannot supply a match. Full reads still show the notices.
+- **PDF lists** keep printed markers such as `2. text` and `- (b) text`. Checkboxes and radio buttons show the option, field name and selection state when available.
+- **HTML lists** honor `start`, `reversed`, `type` and item `value`. Nested lists count independently.
+- **Phrase checks** keep small rates such as `$0.00000012` distinct from zero. A missing phrase on a partial read remains `unverified`, including through an optional provider.
+- **Change reports** use complete saved text up to 64 KiB per page. Larger pages keep a fingerprint for detecting unchanged reads.
+- **Partial PDFs** report readable pages in `items_found` and the document total in `items_total`. The reader skips pages over 1,048,576 characters and continues with later pages. Skipped pages, the page cap, load failures and scans without recovered text all make a missing phrase `unverified`.
 - **Failed PDFs** return `ok: false` for that URL. A file above the size limit returns `content.oversize`. Encrypted, corrupt or mislabeled PDFs return `content.extract`. Check `next_action` before retrying.
 - **Direct raster images:** PNG, JPEG, WebP, and GIF URLs up to 8 MiB (verified by magic bytes) return a native MCP `image` content block plus dimensions (`read_status: "image"`); on the CLI, pass `--out photo.png` to write the image bytes directly to disk. Text views (`focus`, `toc`, `section`, `must_contain`) still fail honestly on raw images.
 - **Replayed answers:** when the content of an app page is returned by an API request, that request is saved (a *replay contract*), and later reads of the URL replay it without running the page, and usually without requesting its HTML. The reply then has `transport: "replay"` and `replay_contract: "used"`, starts with a note that the page was not loaded (left out when `offset` is above 0), and omits `content_complete`; the CLI status line contains `fetch: replay`.
@@ -70,6 +80,10 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
 
 ## Search
 
+Use `site:example.org/docs/` to search the section root and its descendants. It excludes `/docs-old`. A bare domain includes subdomains. An explicit `www.` stays in the host filter. Place operators outside quotes. In `"using site:docs.rs" site:example.org`, only `example.org` restricts the search.
+
+Quoted identifiers retain punctuation, so `"operator<<"` and `"operator>>"` are distinct searches. Exclusions match whole words. Results keep the publisher’s encoded query fields when removing search redirects.
+
 Search accepts neither `tier` nor `tier2`. Send related queries together with `query_variants` and pass the selected search handles to `web_fetch` in the same MCP session. In shell scripts use URLs and `--json` so a line limit such as `head` cannot cut off the result or its metadata.
 
 ```bash
@@ -92,7 +106,7 @@ donsetch search "中華人民共和国 人口" --lang ja
 
 Supports `site:`, `filetype:`, `intitle:`, `"…"`, `-term`, exact identifiers, and versions. Script never implies language: without `lang`, Latin queries default to English (`en`, no country) and non-Latin queries send no language/country.
 
-- **Answer metadata:** `confidence` (`high` | `medium` | `low` — retrieval agreement/coverage, not fact verification), `degraded`, `requested_results` / `returned_results` / `underfilled`, `source_type`, and `cache_age_ms` (only `high`-confidence merged sets are cached).
+- **Answer metadata:** `confidence` (`high` | `medium` | `low` — retrieval agreement/coverage, not fact verification), `degraded`, `requested_results` / `returned_results` / `underfilled`, `source_type`, and `cache_age_ms` (only `high`-confidence local results are cached as a set). Local search counts the age of reused source results toward the time limit for the combined answer. For news, that limit is two minutes.
 - **Diagnostics:** `donsetch search --sources`, `donsetch search doctor`, `donsetch search --explain "query" [--lang TAG]`.
 - **Parallel MCP (keyless, enabled by default):** searches without an explicit `lang` include Parallel's anonymous MCP endpoint (`https://mcp.parallel.ai/mcp`) alongside the other keyless search engines using a reusable per-route session, DonSeTch's versioned `User-Agent`, and automatic ledger backoff on rate limits. Set `[search] parallel_mcp = false` (`DONSETCH_SEARCH__PARALLEL_MCP=false`) or deny `mcp.parallel.ai` in `[rules.url]` to disable it.
 - **Keenable (keyless, enabled by default):** searches without an explicit `lang` include Keenable's public search endpoint (`https://api.keenable.ai/v1/search/public`) alongside the other keyless search engines with a single stateless POST, no key or cookies, `X-Keenable-Title: DonSeTch`, proactive low-quota cooling, and automatic ledger backoff on rate limits (keyless tier: 1,000 requests/hour per IP). Set `[search] keenable = false` (`DONSETCH_SEARCH__KEENABLE=false`) or deny `api.keenable.ai` in `[rules.url]` to disable it.
@@ -156,8 +170,10 @@ donsetch crawl forget docs.python.org
 | `plan` / `explain` | Preview planned pages (topics → breadth → family members + reserves) with per-row reasons and cost; `explain` (`explain=true`) adds the scored candidate table |
 | `get` | Read stored page `pN` from a job (`--job <id>`, defaults to newest) with zero network I/O; supports `--section` and `--offset` |
 | `diff` / `--since-last` | Compare against the host dossier (`--refresh` forces live revalidation), fetch only new/changed pages, and list removed URLs |
-| `resume` | Continue unfinished job `<id>` (`crawl resume <id>` or MCP `resume="<id>"`); completed/walled jobs return idempotently with zero network requests |
+| `resume` | Continue unfinished work with `crawl resume <id>` or MCP `mode="run"` and `resume="<id>"`. Completed and walled jobs return saved results without network requests. |
 | `sites` / `forget` | List cached host dossiers or delete one host's dossier (`fetch` cache untouched) |
+
+Pages with the same introduction keep distinct `pN` handles when the rest differs. A redirect keeps the original plan’s topic and the final URL. The same handle identifies the saved page and its dataset row.
 
 MCP `focus` (CLI `--topic`) scores URLs and site link/title labels lexically (no embeddings or query rewriting). Every named term in `focus` is planned before breadth; receipts report `n/m topics answered` and name missing terms, falling back to breadth when nothing matches.
 
@@ -166,13 +182,13 @@ MCP `focus` (CLI `--topic`) scores URLs and site link/title labels lexically (no
 | `max_pages` | 10 / 1–200 | Pages planned (`plan`) and fetched (`full`/`run`) |
 | `map_limit` | 120 / 1–50,000 | Flat URL list cap in `map` (model still summarizes full inventory up to 100k URLs / 32 sitemaps) |
 | `max_depth` | 2 (`0` = seed only) | Discovery depth |
-| `max_total_chars` (`--max-chars`) | 60,000 / 1–500,000 | Total page Markdown envelope |
+| `max_total_chars` (`--max-chars`) | 60,000 / 1–500,000 | Total Markdown across saved pages. Increase this limit on resume to read pending URLs. Use fetch to read beyond a page already cut short. |
 | `per_page_max` | 8,000 / 1–40,000 | Per-page Markdown cap (`next_offset` marks truncated pages) |
 | `deadline_s` (`--deadline`) | 120 / 1–600 s | Wall-clock budget |
 | `include_paths` / `exclude_paths` | Auto-scoped to seed section | Path globs (`--include` / `--exclude`) |
 | `dataset` (`--dataset`) | `false` | Emit JSONL rows under schema `donsetch.crawl.page` v3 (`handle`, `headings`, `card`, full `markdown`) |
 
-- **Politeness, egress, tier 2 & storage:** honors `robots.txt` by default, shares cross-process host pacing, and starts on direct IP before spreading across [proxy pool lanes](proxies.md). On a direct lane, a classified bot wall (`challenge`/`blocked`, never `auth`/`paywall`) gets at most one capped tier-2 Bladebro escalation per host to render and harvest proven state for tier-1 follow-ups; if the browser also hits a wall or a later page still walls, the host circuit breaker halts immediately (`walled` with class/vendor/status) — never rendering page by page. Jobs keep 50 entries / 7 days; dossiers keep 256 hosts / 20k inventory URLs / 4,096 LRU page memories.
+- **Politeness, egress, tier 2 & storage:** honors `robots.txt` by default, shares cross-process host pacing, and starts outside the [proxy pool](proxies.md) before spreading across it. A configured forward proxy still applies. On a direct lane, a classified bot wall (`challenge`/`blocked`, never `auth`/`paywall`) gets at most one capped tier-2 Bladebro escalation per host to render and harvest proven state for tier-1 follow-ups; if the browser also hits a wall or a later page still walls, the host circuit breaker halts immediately (`walled` with class/vendor/status) — never rendering page by page. Cleanup keeps the newest 50 jobs for up to 7 days, independently of the legacy `fetch.resume_ttl_secs` setting. Dossiers keep 256 hosts / 20k inventory URLs / 4,096 LRU page memories.
 - **Stop reasons:** `map` finishes with `InventoryComplete`, `InventoryLimit`, `FrontierEmpty`, or `Deadline`; `plan` reports `covered`, `budget` (`MaxPages`), or `empty`; `run`/`full` reports `covered`, `budget`, `empty`, `deadline`, `walled`, `cancelled`, or `throttled`.
 
 ## Screenshot

@@ -93,8 +93,10 @@ pub struct RawDoc {
     pub meta: RawMeta,
     pub outline: Vec<OutlineItem>,
     pub page_count: usize,
-    /// Pages actually read: `page_count` capped at `MAX_PAGES`.
+    /// Pages attempted, including those skipped or unavailable.
     pub pages_read: usize,
+    /// Pages omitted in full because their text exceeded the per-page limit.
+    pub oversized_pages: usize,
 }
 
 /// Pages parsed per document. Each page is a rasterization (up to
@@ -103,6 +105,14 @@ pub struct RawDoc {
 /// thousand near-empty pages, which is hours of work for a note that
 /// says "scanned". The remainder is reported, not read.
 pub const MAX_PAGES: usize = 500;
+const MAX_PAGE_CHARS: usize = 1_048_576;
+
+// Exercise the same PDFium and partial-read paths with a small test page.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PAGE_CHARS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_PAGE_CHARS) };
+}
 
 /// What the wrapper itself can fail with.
 #[derive(Debug)]
@@ -184,7 +194,7 @@ fn decode_utf16_from_byte_count(buf: &[u16], byte_count: usize) -> String {
 pub fn is_dingbat_family(name: &str) -> bool {
     let n = name.to_lowercase();
     n.contains("wingdings")
-        || n.contains("zapf")
+        || n.contains("dingbats")
         || n.contains("webdings")
         || n.contains("marlett")
         || n.contains("monotype sorts")
@@ -199,19 +209,18 @@ pub const DONSETCH_MONO_HINT: u32 = 0x8000_0000;
 
 fn mono_font_name(name: &str) -> bool {
     let n = name.to_lowercase();
-    n.contains("mono")
+    // "Monotype" names the foundry, and "Unicode" describes coverage.
+    // Neither implies a fixed-pitch face.
+    n.split("monotype").any(|part| part.contains("mono"))
         || n.contains("courier")
         || n.contains("consol")
-        || n.contains("code")
+        || n.split("unicode").any(|part| part.contains("code"))
         || n.contains("menlo")
         || n.contains("monaco")
         || n.contains("terminal")
         || n.contains("typewriter")
         || n.contains("mplus1m")
-        || n.contains("source code")
-        || n.contains("inconsolata")
         || n.contains("jetbrains")
-        || n.contains("fira code")
 }
 
 /// Is the glyph's font family a monospace font? `family` is an index
@@ -352,6 +361,8 @@ impl Default for LoadOpts {
 /// requested via LoadOpts.
 pub struct PageInput {
     pub chars: PageChars,
+    /// Thin painted paths in page coordinates, including on text-only pages.
+    pub(super) rules: Vec<[f32; 4]>,
     /// Rasterized page (transient : treat as scratch, extract what you
     /// need during the sink call).
     pub bitmap: Option<super::pixels::PageBitmap>,
@@ -551,6 +562,7 @@ where
             outline: walk_outlines(doc),
             page_count,
             pages_read,
+            oversized_pages: 0,
         };
         let mut pages_out: Vec<P> = Vec::with_capacity(pages_read);
         let mut font_index: std::collections::HashMap<String, u16> =
@@ -570,6 +582,9 @@ where
         PIXELS.set(0);
         let mut annotations = 0usize;
         let mut characters = 0usize;
+        let page_limit = MAX_PAGE_CHARS;
+        #[cfg(test)]
+        let page_limit = TEST_PAGE_CHARS.get().min(page_limit);
         for pi in 0..pages_read {
             let page = FPDF_LoadPage(doc, pi as i32);
             if page.is_null() {
@@ -590,13 +605,33 @@ where
             let width = FPDF_GetPageWidthF(page) as f32;
             let height = FPDF_GetPageHeightF(page) as f32;
 
-            // Image-object count (scanned detection).
+            // Collect thin table borders during the existing object walk.
+            // Text-rich pages often have these and no bitmap.
             let mut images = 0usize;
+            let mut rules = Vec::new();
             let nobj = FPDFPage_CountObjects(page);
             for oi in 0..nobj.clamp(0, 4096) {
                 let obj = FPDFPage_GetObject(page, oi);
-                if !obj.is_null() && FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_IMAGE {
-                    images += 1;
+                if obj.is_null() {
+                    continue;
+                }
+                match FPDFPageObj_GetType(obj) {
+                    FPDF_PAGEOBJ_IMAGE => images += 1,
+                    FPDF_PAGEOBJ_PATH if opts.want_pixels => {
+                        let (mut l, mut b, mut r, mut t) = (0.0, 0.0, 0.0, 0.0);
+                        let (mut fill, mut stroke) = (0, 0);
+                        if FPDFPageObj_GetBounds(obj, &mut l, &mut b, &mut r, &mut t) != 0
+                            && [l, r, b, t, height].iter().all(|v| v.is_finite())
+                            && l <= r
+                            && b <= t
+                            && (r - l).min(t - b) <= 2.0
+                            && FPDFPath_GetDrawMode(obj, &mut fill, &mut stroke) != 0
+                            && (fill != 0 || stroke != 0)
+                        {
+                            rules.push([l, height - t, r, height - b]);
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -615,8 +650,14 @@ where
                 if characters > 8_000_000 {
                     return Err(LoadError::Limit);
                 }
+                // A prefix could look like a complete page and turn a missing
+                // phrase into a false negative. Keep later pages independent.
+                if n > page_limit {
+                    raw.oversized_pages += 1;
+                    continue;
+                }
                 chars.reserve(n.min(262_144));
-                for i in 0..n.min(1_048_576) {
+                for i in 0..n {
                     let i32_i = i as i32;
                     let cp_raw = FPDFText_GetUnicode(tp, i32_i);
                     let cp = char::from_u32(cp_raw).unwrap_or('\0');
@@ -745,6 +786,7 @@ where
             let char_count = chars.len();
             let needs_pixels = char_count < 200 || images > 0;
             pages_out.push(page_sink(PageInput {
+                rules,
                 chars: PageChars {
                     index: pi,
                     width,
@@ -777,6 +819,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_typefaces_are_not_code_or_symbols_by_name_overlap() {
+        for name in [
+            "ArialUnicodeMS",
+            "Lucida Sans Unicode",
+            "Monotype Corsiva",
+            "MonotypeGaramond",
+        ] {
+            assert!(!mono_font_name(name), "{name}");
+        }
+        for name in [
+            "FiraCode",
+            "Source Code Pro",
+            "Monotype Sans Mono",
+            "Consolas",
+        ] {
+            assert!(mono_font_name(name), "{name}");
+        }
+        assert!(!is_dingbat_family("ZapfChancery-MediumItalic"));
+        assert!(!is_dingbat_family("Zapfino"));
+        assert!(is_dingbat_family("ZapfDingbats"));
+        assert!(is_dingbat_family("ITC Zapf Dingbats"));
+    }
 
     // A glyph whose font has no PDFium-reportable name reaches the
     // mono check with family==0 while the interned `fonts` list is

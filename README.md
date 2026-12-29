@@ -68,7 +68,9 @@ npm install -g donsetch
 donsetch setup
 ```
 
-The first `donsetch` command downloads a release binary [verified against the npm package’s SHA-256 pin](SECURITY.md#verify-a-release) (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
+The first `donsetch` command downloads a release binary [verified against the SHA-256 checksum published on npm](SECURITY.md#verify-a-release) (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
+
+**macOS** builds can arrive after Linux and Windows. If an older updater reports a missing checksum for a delayed Mac download, use `npm install -g donsetch@latest` once the Mac archive appears. The new launcher checks the Mac checksum for that exact release.
 
 | Platform / Agent | Install or connect |
 |---|---|
@@ -214,7 +216,7 @@ Every view works over the extracted source, including PDFs and site adapters. Yo
 | “Where is the answer?” | `focus` | Relevant passages, best first, with their section paths. |
 | “What's in this document?” | `toc` | Headings and section IDs, without the body. |
 | “Read that part.” | `section` | One section and its subsections. |
-| “What changed?” | `since_last` | Changes against your stored previous read, or `unchanged`. |
+| “What changed?” | `since_last` | Changed sections or `unchanged`. Without a complete comparison, you get the page. |
 | “Read the video transcript.” | `transcript` | Opt-in YouTube captions (`true` or lang code); off by default to save tokens, searchable by `focus` and `must_contain`. |
 | “Keep going.” | `offset` | Continue at the returned `next_offset`. |
 
@@ -223,7 +225,9 @@ donsetch fetch https://doc.rust-lang.org/std/vec/struct.Vec.html \
   --must-contain with_capacity --must-contain amortized
 ```
 
-Amounts match by value: `15M` can find `EUR 15 000 000`. An unread portion makes an absence check `unverified`; it does not become a false “not found.” Use `--links` when you need citation URLs.
+HTML and PDF lists keep source numbering, including lists that start midway through a sequence. PDF phrase checks can find words split across lines when the document also prints them whole. Phrase checks include visible article notes, warnings and forum replies. Amounts match by value, so `15M` can find `EUR 15 000 000`. If part of the page is unread, a missing phrase stays `unverified`. Use `--links` when you need citation URLs.
+
+Crawl pages with a shared introduction keep separate handles when their content differs. If the job runs out of characters, raise `--max-chars` when resuming it.
 
 [Fetch views, search options, crawl budgets, and result formats →](docs/tools.md)
 
@@ -241,9 +245,9 @@ Browser reads honor [Chrome startup flags](docs/setup.md#chrome-startup-flags-fo
 
 **JavaScript runs when it has a job.** A challenge can mint clearance in V8. An application shell can run its own program against a data-only DOM. Nothing is laid out or painted. When a successful content run reveals a reusable data request, the fetcher stores that request and replays it over HTTP on later encounters. A broken replay is discarded and re-learned. A reply built from a replay is marked `fetch: replay` (`transport: "replay"` over MCP) and starts with a note that the page was not loaded. With `--replay-contract off` (`replay_contract: "off"` over MCP), the page is loaded, and the saved request is removed once the page was read.
 
-**Search ranks evidence.** Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
+**Search ranks evidence.** Use `site:example.org/docs` to restrict results to that section. Inside a quoted phrase, `site:` stays part of the text. Quoted symbols such as `"operator<<"` stay distinct from `"operator>>"`. Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
 
-**PDFs use text and pixels together.** PDFium supplies glyphs and rendered pixels from the same document. DonSeTch uses both to recover reading order, tables, and forms. Scans and corrupt text regions can use optional OCR, with uncertainty marked. Set size, page and OCR limits in `donsetch settings fetch`. [PDF reads](docs/tools.md#fetch) flag unread pages as partial. A corrupt, encrypted or oversized PDF returns an error for that file, so other URLs in the batch can still succeed.
+**PDFs keep columns and tables readable.** DonSeTch uses text positions, drawn borders and rendered pixels to recover reading order, table cells and selected form options. Optional OCR reads scans and damaged text layers. Set size, page and OCR limits in `donsetch settings fetch`. [PDF reads](docs/tools.md#fetch) flag unread pages as partial. A corrupt, encrypted or oversized PDF returns an error for that file, so other URLs in the batch can still succeed.
 
 [Architecture, cache behavior, local state, and source map →](docs/architecture.md)
 
@@ -299,9 +303,11 @@ Restart the MCP server after changing the pool. The important part is what uses 
 |---|---|---|
 | Search | Uses pool lanes for engine requests | Automatic |
 | Crawl | Starts direct; later reads can spread across pool lanes | `donsetch proxy crawl off` disables pool use |
-| Fetch | Uses your own IP | `donsetch proxy fetch on` enables the pool |
+| Fetch | Starts outside the pool | `donsetch proxy fetch on` enables the pool |
 
-“Direct” here means outside the pool. A configured `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` can still route that request. A failed configured proxy is reported; it does not silently fall back to your IP.
+“Direct” here means outside the pool. A configured `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` can still carry the request. If that proxy fails, DonSeTch reports the failure without switching to your IP.
+
+**Does your proxy require the CONNECT hostname to match the TLS name (SNI)?** DonSeTch sends a locally checked IP by default. If every proxy you use blocks private DNS answers, run `donsetch settings set proxy.remote_dns true` and restart MCP. See [who resolves the destination](docs/proxies.md#who-resolves-the-destination).
 
 **Crawl contacts the seed directly before pool lanes take over.** To keep a site entirely out of scope, use a [local deny rule](docs/rules.md).
 

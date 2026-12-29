@@ -10,6 +10,7 @@
 //! layout model beyond the geometry itself.
 
 use super::layout::{Line, PageLines};
+use std::collections::HashMap;
 
 /// Normalized text for cross-page furniture matching.
 fn norm_key(t: &str) -> String {
@@ -54,11 +55,33 @@ fn norm_key(t: &str) -> String {
 /// half of its word bigrams are frequent in its band: carried by that band
 /// on at least three of the first six pages. Lines set at 1.18 times the
 /// document's dominant text size or larger are left out of that bigram
-/// test.
+/// test and keep their digits when testing for recurrence.
 pub fn suppress_furniture(pages: &mut [PageLines]) {
     if pages.len() < 4 {
         return;
     }
+    // A running page number can vary. A digit in a title can be the
+    // only distinction between sections ("Article 1", "Article 2").
+    let body = {
+        let interior: Vec<_> = pages
+            .iter()
+            .flat_map(|p| {
+                p.lines
+                    .iter()
+                    .filter(|l| l.y1 > p.height * 0.10 && l.y0 < p.height * 0.92)
+            })
+            .collect();
+        super::blocks::font_ctx(&interior).body_size.max(0.1)
+    };
+    let heading_size = |l: &Line| l.size / body >= 1.18;
+    let key_for = |l: &Line| {
+        let key = norm_key(&l.text);
+        if heading_size(l) && key.contains('#') && !is_page_number(&key) {
+            l.text.trim().to_lowercase()
+        } else {
+            key
+        }
+    };
     let mut hist: std::collections::HashMap<(String, u8), usize> = std::collections::HashMap::new(); // (normtext, 0=top|1=bottom) -> page count
     for p in pages.iter() {
         let mut seen_here: std::collections::HashSet<(String, u8)> =
@@ -71,7 +94,7 @@ pub fn suppress_furniture(pages: &mut [PageLines]) {
             } else {
                 continue;
             };
-            let key = (norm_key(&l.text), band);
+            let key = (key_for(l), band);
             if seen_here.insert(key.clone()) {
                 *hist.entry(key).or_default() += 1;
             }
@@ -90,7 +113,7 @@ pub fn suppress_furniture(pages: &mut [PageLines]) {
             };
             match band {
                 Some(b) => {
-                    let key = (norm_key(&l.text), b);
+                    let key = (key_for(l), b);
                     let recurs = hist.get(&key).map(|n| *n >= need).unwrap_or(false);
                     // Keep: not a page number, not recurring furniture.
                     !is_page_number(&key.0) && !recurs
@@ -124,11 +147,6 @@ pub fn suppress_furniture(pages: &mut [PageLines]) {
     // is 11 pt bold over a 10 pt body. A title that repeats exactly on most
     // pages is still pass 1's to drop.
     if pages.len() >= 4 {
-        let body = {
-            let all: Vec<&Line> = pages.iter().flat_map(|p| p.lines.iter()).collect();
-            super::blocks::font_ctx(&all).body_size.max(0.1)
-        };
-        let heading_size = |l: &Line| l.size / body >= 1.18;
         let mut bfreq: [std::collections::HashMap<String, usize>; 2] = [
             std::collections::HashMap::new(),
             std::collections::HashMap::new(),
@@ -214,6 +232,55 @@ pub fn page_order(mut lines: Vec<Line>) -> Vec<Line> {
     let mut acc = Vec::with_capacity(lines.len());
     cut(lines, 0, &mut acc, body);
     acc
+}
+
+/// Read the lines of the `columns` as the stream wrote them. The others keep
+/// the order they come in, and go in blocks (a title, a table, a note) before
+/// the first column line below them.
+pub fn columns_in_order(lines: Vec<Line>, columns: &HashMap<u32, (usize, f32, f32)>) -> Vec<Line> {
+    let (mut out, others): (Vec<Line>, Vec<Line>) =
+        (lines.into_iter()).partition(|l| columns.contains_key(&l.order));
+    let run = |l: &Line| columns[&l.order].0;
+    out.sort_by(|a, b| run(a).cmp(&run(b)).then(a.y0.total_cmp(&b.y0)));
+    let mut blocks: Vec<([f32; 4], Vec<Line>)> = Vec::new();
+    for l in others {
+        // A block ends where a column line would come inside its box.
+        if let Some((b, block)) = blocks.last_mut() {
+            let (x0, y0) = (b[0].min(l.x0), b[1].min(l.y0));
+            let (x1, y1) = (b[2].max(l.x1), b[3].max(l.y1));
+            if !out.iter().any(|o| {
+                let y = (o.y0 + o.y1) * 0.5;
+                o.x0 < x1 && x0 < o.x1 && y0 < y && y < y1
+            }) {
+                *b = [x0, y0, x1, y1];
+                block.push(l);
+                continue;
+            }
+        }
+        blocks.push(([l.x0, l.y0, l.x1, l.y1], vec![l]));
+    }
+    blocks.sort_by(|a, b| a.0[1].total_cmp(&b.0[1]));
+    for ([x0, y0, x1, _], block) in blocks {
+        let same_column = |o: &Line| {
+            let column = columns.get(&o.order).map_or((o.x0, o.x1), |c| (c.1, c.2));
+            column.0 < x1 && x0 < column.1
+        };
+        let below = out.iter().position(|o| same_column(o) && o.y0 > y0);
+        let above = || out.iter().rposition(same_column).map(|i| i + 1);
+        let at = below.or_else(above).unwrap_or(out.len());
+        out.splice(at..at, block);
+    }
+    // Nothing comes between the halves of a word split at a line end.
+    for i in (0..out.len()).rev() {
+        let Some(rest) = out[i].hyphen.and_then(|h| h.checked_add(1)) else {
+            continue;
+        };
+        let next = out[i + 1..].iter().position(|l| l.order == rest);
+        if let Some(n) = next {
+            out[i..=i + n].rotate_left(1);
+        }
+    }
+    out
 }
 
 fn median_size(lines: &[Line]) -> f32 {
@@ -364,6 +431,7 @@ mod furniture_tests {
             font: 0,
             glyphs: text.len(),
             order: 0,
+            hyphen: None,
             page,
         }
     }
@@ -376,6 +444,7 @@ mod furniture_tests {
                 width: 612.0,
                 height: 792.0,
                 images: 0,
+                columns: HashMap::new(),
                 fusion: None,
                 lines: vec![
                     line("Running document header", 20.0, index),
@@ -414,6 +483,7 @@ mod furniture_tests {
                 width: 720.0,
                 height: 540.0,
                 images: 0,
+                columns: HashMap::new(),
                 fusion: None,
                 lines: vec![
                     Line {
@@ -478,6 +548,11 @@ mod furniture_tests {
     }
 
     #[test]
+    fn titles_that_differ_only_by_number_survive() {
+        assert_titles_survive(&["Q1 Revenue", "Q2 Revenue", "Q3 Revenue", "Q4 Revenue"]);
+    }
+
+    #[test]
     fn a_title_repeated_on_every_slide_is_still_furniture() {
         // Heading size keeps a line out of the bigram families only: the
         // same title on every page is recurring furniture for pass 1.
@@ -517,6 +592,7 @@ mod furniture_tests {
                     width: 612.0,
                     height: 792.0,
                     images: 0,
+                    columns: HashMap::new(),
                     fusion: None,
                     lines: vec![
                         line(
@@ -559,6 +635,7 @@ mod furniture_tests {
                 width: 612.0,
                 height: 792.0,
                 images: 0,
+                columns: HashMap::new(),
                 fusion: None,
                 lines: vec![line("Body evidence", 300.0, index)],
             })

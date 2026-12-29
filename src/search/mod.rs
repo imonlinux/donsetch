@@ -249,6 +249,11 @@ fn cache_ttl(intent: Intent, query: &str) -> Duration {
         "recent",
         "this week",
         "this month",
+        "current",
+        "currently",
+        "incumbent",
+        "earnings",
+        "quarterly",
         "price",
         "stock",
         "weather",
@@ -265,6 +270,22 @@ fn cache_ttl(intent: Intent, query: &str) -> Duration {
         Intent::Code => Duration::from_secs(900),
         _ => Duration::from_secs(1800),
     }
+}
+
+/// A new merge must not restart the clock on cached evidence. Keep each
+/// source's recorded age intact for reporting, including after a restart.
+fn merged_ttl(intent: Intent, query: &str, reports: &[EngineReport]) -> Duration {
+    let limit = if news::wants_news(query, intent) {
+        lane_cache::NEWS_TTL
+    } else {
+        cache_ttl(intent, query)
+    };
+    let oldest = reports
+        .iter()
+        .filter_map(|r| r.cache_age_ms)
+        .max()
+        .unwrap_or(0);
+    limit.saturating_sub(Duration::from_millis(oldest))
 }
 
 /// Year mentions inside the [current-2, current+1] window are
@@ -297,13 +318,6 @@ fn calendar_year(days: i64) -> i64 {
     era * 400 + yoe + i64::from(mp >= 10)
 }
 
-/// Normalize a query for cache and single-flight keys. Casing,
-/// punctuation and stopwords collapse. These stay distinct: `+` and
-/// `#` as word characters (`c++`, `c#`), a `-` that starts a token (an
-/// exclusion, of a word or of a quoted phrase), a `"…"` phrase with
-/// its stopwords, an uppercase `OR`, and the `site:`, `filetype:` and
-/// `intitle:` operators as [`query::compile`] reads them, appended in
-/// that order after the terms.
 /// The language part of a search cache/single-flight key. Two languages are
 /// two searches: the same words can answer in different source sets.
 fn lang_tag(query: &str, lang: Option<&Lang>) -> String {
@@ -332,6 +346,8 @@ fn local_cache_key(
     )
 }
 
+/// Normalize free words for cache and single-flight keys. Preserve punctuation
+/// in quoted phrases and exclusions, where it can change the requested match.
 fn norm_query(q: &str) -> String {
     const STOP: &[&str] = &[
         "a", "an", "the", "is", "are", "was", "were", "of", "in", "on", "at", "to", "for", "and",
@@ -344,8 +360,9 @@ fn norm_query(q: &str) -> String {
             .map(str::to_string)
             .collect()
     }
-    let compiled = query::compile(q);
-    if query::QueryFacts::new(q).is_identifier() {
+    let facts = query::QueryFacts::new(q);
+    let compiled = facts.compiled();
+    if facts.is_identifier() {
         return format!(
             "identifier:{}",
             q.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -358,10 +375,10 @@ fn norm_query(q: &str) -> String {
     let mut exclude_phrase = false;
     for (i, segment) in segments.iter().enumerate() {
         if i % 2 == 1 {
-            let phrase = words(segment);
+            let phrase = segment.trim().to_lowercase();
             if !phrase.is_empty() {
                 let sign = if exclude_phrase { "-" } else { "" };
-                key.push(format!("{sign}\"{}\"", phrase.join(" ")));
+                key.push(format!("{sign}\"{phrase}\""));
             }
             continue;
         }
@@ -374,9 +391,8 @@ fn norm_query(q: &str) -> String {
             if token == "OR" {
                 key.push(token.to_string());
             } else if let Some(excluded) = token.strip_prefix('-') {
-                let excluded = words(excluded);
                 if !excluded.is_empty() {
-                    key.push(format!("-{}", excluded.join("-")));
+                    key.push(token.to_lowercase());
                 }
             } else {
                 key.extend(
@@ -387,13 +403,13 @@ fn norm_query(q: &str) -> String {
             }
         }
     }
-    if let Some(site) = compiled.site {
+    if let Some(site) = &compiled.site {
         key.push(format!("site:{site}"));
     }
-    if let Some(filetype) = compiled.filetype {
+    if let Some(filetype) = &compiled.filetype {
         key.push(format!("filetype:{filetype}"));
     }
-    if let Some(title) = compiled.intitle {
+    if let Some(title) = &compiled.intitle {
         key.push(format!("intitle:\"{}\"", title.to_lowercase()));
     }
     key.join(" ")
@@ -895,12 +911,23 @@ impl Searcher {
     /// out (`Some(0)` when the bucket has a token). A lane the ledger is
     /// resting, or one whose pace is longer than this call will pay, is
     /// reported rather than silently dropped.
+    #[cfg(test)]
     fn plan_lane(
         &self,
         source: &str,
         skipped: &mut Vec<(String, EngineResult)>,
     ) -> Option<Duration> {
-        self.plan_lane_route(source, false, skipped)
+        let mut ignored = HashMap::new();
+        self.plan_lane_route(source, false, skipped, &mut ignored)
+    }
+
+    fn plan_lane_tracked(
+        &self,
+        source: &str,
+        skipped: &mut Vec<(String, EngineResult)>,
+        reserved_keys: &mut HashMap<String, String>,
+    ) -> Option<Duration> {
+        self.plan_lane_route(source, false, skipped, reserved_keys)
     }
 
     fn plan_lane_route(
@@ -908,6 +935,7 @@ impl Searcher {
         source: &str,
         via_proxy: bool,
         skipped: &mut Vec<(String, EngineResult)>,
+        reserved_keys: &mut HashMap<String, String>,
     ) -> Option<Duration> {
         let key = ledger::key(lane_source(source), ledger_lane_of(source, via_proxy));
         let state = self
@@ -916,7 +944,10 @@ impl Searcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reserve(&key);
         match state {
-            ledger::State::Ready => Some(Duration::ZERO),
+            ledger::State::Ready => {
+                reserved_keys.insert(source.to_string(), key);
+                Some(Duration::ZERO)
+            }
             ledger::State::Paced(secs) => {
                 let wait = Duration::from_secs(secs);
                 if wait <= PACE_WAIT_MAX {
@@ -939,21 +970,52 @@ impl Searcher {
         }
     }
 
-    /// Tell the ledger what a lane's request amounted to.
-    fn record_lane(&self, source: &str, status: &str) {
-        self.record_lane_route(source, false, status);
+    fn release_ledger_key(&self, key: &str) {
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release(key);
     }
 
-    fn record_lane_route(&self, source: &str, via_proxy: bool, status: &str) {
+    fn consume_ledger_reservation(&self, key: &str) {
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consume_reservation(key);
+    }
+
+    #[cfg(test)]
+    fn record_lane(&self, source: &str, status: &str) {
+        self.record_lane_route(source, false, status, None);
+    }
+
+    /// Tell the ledger what a lane's request amounted to, releasing any
+    /// mismatched or unused reservation from `reserved_keys`.
+    fn record_lane_route(
+        &self,
+        source: &str,
+        via_proxy: bool,
+        status: &str,
+        reserved_key: Option<String>,
+    ) {
         let Some(outcome) = ledger::classify(status) else {
+            if let Some(key) = reserved_key {
+                self.release_ledger_key(&key);
+            }
             return;
         };
         let retry = ledger::retry_after(status);
         let key = ledger::key(lane_source(source), ledger_lane_of(source, via_proxy));
-        self.ledger
+        let mut ledger = self
+            .ledger
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(&key, outcome, retry);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev_key) = reserved_key
+            && prev_key != key
+        {
+            ledger.release(&prev_key);
+        }
+        ledger.record(&key, outcome, retry);
     }
 
     /// The shared egress pool (crawl/fetch attach the same Arc).
@@ -1199,19 +1261,18 @@ impl Searcher {
                 }
                 let id = proxy.id();
                 let started = Instant::now();
-                let probe = this.fetcher.fetch_once_via(
-                    "https://api.ipify.org/",
-                    &[],
-                    Some(&proxy),
-                    false,
-                    None,
-                );
-                match tokio::time::timeout(PROBE_TIMEOUT.min(remaining), probe).await {
-                    Ok(Ok(o)) if o.status == 200 => {
+                let probe = this
+                    .fetcher
+                    .layer()
+                    .proxy_exit_ip(&proxy, PROBE_TIMEOUT.min(remaining));
+                match probe.await {
+                    Ok(_) => {
                         echo_available = true;
                         this.pool.observe_rtt(&id, started.elapsed());
                     }
-                    Ok(Err(e)) if format!("{e}").contains("CONNECT -> 407") => {
+                    Err(crate::error::FetchError::Http(msg))
+                        if msg.starts_with("CONNECT -> 407") =>
+                    {
                         this.pool.report_auth_fail(&id);
                     }
                     _ => {
@@ -1699,7 +1760,7 @@ impl Searcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&cache_key)
-            && at.elapsed() < cache_ttl(intent, query)
+            && at.elapsed() < merged_ttl(intent, query, reports)
             && quality.confidence == quality::Confidence::High
         {
             let mut results = cached.clone();
@@ -1951,19 +2012,21 @@ impl Searcher {
             requests: &engine_allowance,
             facts: Some(&query_facts),
         };
+        let mut reserved_keys: HashMap<String, String> = HashMap::new();
         for (engine, q, eg) in assign_egresses(self.pool.as_ref(), assignments, &mut used_egresses)
         {
             let name = engine_name(&engine).to_string();
+            let key = lane_cache::engine_key(&name, intent, &effective_lang_tag, query, &q);
             let cached = self
                 .lane_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&name, &q, intent, &effective_lang_tag);
+                .contains_key(&key);
             let via_proxy = eg.proxy.is_some();
             let pace = if cached {
                 Some(Duration::ZERO)
             } else {
-                self.plan_lane_route(&name, via_proxy, &mut skipped)
+                self.plan_lane_route(&name, via_proxy, &mut skipped, &mut reserved_keys)
             };
             let Some(pace) = pace else {
                 continue;
@@ -1984,10 +2047,10 @@ impl Searcher {
                 name.clone(),
                 Box::pin(lane_cache::run(
                     &self.lane_cache,
+                    key,
                     name.clone(),
-                    q.clone(),
+                    query,
                     intent,
-                    effective_lang_tag.clone(),
                     paced(
                         pace,
                         Box::pin(tasks::engine_task_with_budget(
@@ -2025,7 +2088,7 @@ impl Searcher {
             {
                 Some(Duration::ZERO)
             } else {
-                self.plan_lane(v, &mut skipped)
+                self.plan_lane_tracked(v, &mut skipped, &mut reserved_keys)
             };
             let Some(pace) = pace else {
                 continue;
@@ -2034,10 +2097,10 @@ impl Searcher {
                 engine_name(v).to_string(),
                 Box::pin(lane_cache::run(
                     &self.lane_cache,
+                    lane_cache::lane_key(v, intent, &effective_lang_tag, query),
                     v.to_string(),
-                    query.to_string(),
+                    query,
                     intent,
-                    effective_lang_tag.clone(),
                     paced(
                         pace,
                         Box::pin(vertical_task(
@@ -2068,7 +2131,7 @@ impl Searcher {
         // exist produces nothing rather than a 404 dressed as an answer.
         let fast_lookup_budget = (fanout_soft_mark() * 3 / 4).max(Duration::from_millis(900));
         if let Some(item) = resolve::item(&query::QueryFacts::new(query))
-            && let Some(pace) = self.plan_lane("docs", &mut skipped)
+            && let Some(pace) = self.plan_lane_tracked("docs", &mut skipped, &mut reserved_keys)
         {
             futures.push((
                 "docs".to_string(),
@@ -2090,7 +2153,7 @@ impl Searcher {
         // shorter budget than the fan-out's soft mark so its answer lands with
         // the first ones instead of arriving late.
         if let Some(plan) = resolve::plan(query)
-            && let Some(pace) = self.plan_lane("registry", &mut skipped)
+            && let Some(pace) = self.plan_lane_tracked("registry", &mut skipped, &mut reserved_keys)
         {
             futures.push((
                 "registry".to_string(),
@@ -2111,7 +2174,9 @@ impl Searcher {
         // window — but the open web still runs, because the official page an
         // announcement points at is often not in the wire's index.
         if news::wants_news(query, intent) {
-            if let Some(pace) = self.plan_lane("bing-news", &mut skipped) {
+            if let Some(pace) =
+                self.plan_lane_tracked("bing-news", &mut skipped, &mut reserved_keys)
+            {
                 // The wire is a search endpoint, not a publisher's API: it rides
                 // the pool like any engine, so one direct-IP throttle does not
                 // silence every news query.
@@ -2136,7 +2201,7 @@ impl Searcher {
                     ),
                 ));
             }
-            if let Some(pace) = self.plan_lane("feed", &mut skipped) {
+            if let Some(pace) = self.plan_lane_tracked("feed", &mut skipped, &mut reserved_keys) {
                 futures.push((
                     "feed".to_string(),
                     paced(
@@ -2149,7 +2214,7 @@ impl Searcher {
                     ),
                 ));
             }
-            if let Some(pace) = self.plan_lane("gdelt", &mut skipped) {
+            if let Some(pace) = self.plan_lane_tracked("gdelt", &mut skipped, &mut reserved_keys) {
                 futures.push((
                     "gdelt".to_string(),
                     paced(
@@ -2240,6 +2305,9 @@ impl Searcher {
                 }
                 kept.push((name, fut));
             } else {
+                if let Some(reserved_key) = reserved_keys.remove(&name) {
+                    self.release_ledger_key(&reserved_key);
+                }
                 skipped.push((name, Err(("not-asked".into(), "budget".into(), false))));
             }
         }
@@ -2308,8 +2376,11 @@ impl Searcher {
                 Ok(answer) => {
                     let base = engine_health_key(&engine);
                     let via_proxy = answer.engine_lane && answer.egress != "direct";
+                    let reserved_key = reserved_keys.remove(&engine);
                     if answer.cache_age.is_none() {
-                        self.record_lane_route(&engine, via_proxy, "ok");
+                        self.record_lane_route(&engine, via_proxy, "ok", reserved_key);
+                    } else if let Some(key) = reserved_key {
+                        self.release_ledger_key(&key);
                     }
                     if answer.class.credits() && answer.cache_age.is_none() {
                         // A real answer: the only branch that earns the source,
@@ -2358,7 +2429,8 @@ impl Searcher {
                 Err((status, egress_id, was_engine)) => {
                     let base = engine_health_key(&engine);
                     let via_proxy = was_engine && egress_id != "direct";
-                    self.record_lane_route(&engine, via_proxy, &status);
+                    let reserved_key = reserved_keys.remove(&engine);
+                    self.record_lane_route(&engine, via_proxy, &status, reserved_key);
                     // Dead proxies and auth failures are egress/BYOK
                     // problems, not engine failures : don't quarantine
                     // or distrust the engine over them.
@@ -2419,9 +2491,13 @@ impl Searcher {
         // A source that did not answer inside the budget is named as late, not
         // as absent: the difference is whether rephrasing could help.
         for name in late {
-            // A lane that could not answer inside the budget is a slow lane:
-            // the ledger rests it briefly so the next search does not wait on it.
-            self.record_lane(&name, "late");
+            if let Some(key) = reserved_keys.remove(&name) {
+                if engine_allowance.spent(&name) > 0 {
+                    self.consume_ledger_reservation(&key);
+                } else {
+                    self.release_ledger_key(&key);
+                }
+            }
             report.push(EngineReport {
                 cache_age_ms: None,
                 requests: engine_allowance.spent(&name),
@@ -2432,6 +2508,11 @@ impl Searcher {
                 ms: 0,
                 egress: "-".into(),
             });
+        }
+        // Release any remaining reservation (e.g. deferred wave-2 lanes that
+        // never launched and did not produce an outcome entry).
+        for (_, key) in reserved_keys.drain() {
+            self.release_ledger_key(&key);
         }
 
         if per_engine.is_empty() {
@@ -2631,7 +2712,8 @@ impl Searcher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let cacheable = quality.confidence == quality::Confidence::High;
+        let cacheable = quality.confidence == quality::Confidence::High
+            && !merged_ttl(intent, query, &report).is_zero();
         if cacheable {
             let snapshot = {
                 let mut cache = self
@@ -2975,49 +3057,12 @@ fn web_answer(status: &str) -> bool {
     )
 }
 
-/// Enforce `site:domain.com` operator: extract the target domain
-/// from the query and remove results whose host doesn't match.
-/// Engines (especially Bing/DDG) don't strictly respect `site:` :
-/// they often inject related results from other domains. This
-/// post-merge filter ensures the agent only sees results from the
-/// requested domain.
-///
-/// Matches `domain.com` and any subdomain `*.domain.com`.
-/// Case-insensitive. Strips `www.` prefix before comparison.
-/// `site:domain.com/path` also requires the URL path to start with
-/// `/path`; a scheme in the value (`site:https://domain.com`) is
-/// ignored.
-/// (#190) site: filters BYOK results too: the same filtering and count
-/// semantics as the local engine sweeps. Redirect rows whose target
-/// host can not match the scanned domain (google goto proxies) drop;
-/// fail closed.
+/// Reapply the same site constraint to merged, cached and provider answers.
 pub(crate) fn site_filter(query: &str, results: &mut Vec<Merged>) {
-    let q = query.to_lowercase();
-    let mut site_domain: Option<String> = None;
-    for token in q.split_whitespace() {
-        if let Some(rest) = token.strip_prefix("site:") {
-            let domain = rest.trim_end_matches('/');
-            if !domain.is_empty() {
-                site_domain = Some(domain.to_string());
-                break;
-            }
-        }
-    }
-    let Some(site) = site_domain else {
+    let Some(site) = query::compile(query).site else {
         return;
     };
-    let (domain, path) = query::site_scope(&site);
-    // Use raw host (not host_of which strips www.) so
-    // `site:www.wikipedia.org` matches only www., while
-    // `site:wikipedia.org` matches all subdomains.
-    results.retain(|r| {
-        let Ok(u) = url::Url::parse(&r.url) else {
-            return false;
-        };
-        let host = u.host_str().map(|h| h.to_lowercase()).unwrap_or_default();
-        (host == domain || host.ends_with(&format!(".{domain}")))
-            && query::site_path_matches(&u, path)
-    });
+    results.retain(|r| url::Url::parse(&r.url).is_ok_and(|url| query::site_matches(&url, &site)));
 }
 
 /// A fresh answer shared only with callers waiting on the same request.
@@ -3415,21 +3460,7 @@ mod tests {
             std::fs::write(&bundle, cert.cert.pem()).unwrap();
             // Nextest gives this owned trust bundle its own process.
             unsafe { std::env::set_var("SSL_CERT_FILE", &bundle) };
-            let mut config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![rustls_pki_types::CertificateDer::from(
-                        cert.cert.der().to_vec(),
-                    )],
-                    rustls_pki_types::PrivateKeyDer::Pkcs8(
-                        rustls_pki_types::PrivatePkcs8KeyDer::from(
-                            cert.signing_key.serialize_der(),
-                        ),
-                    ),
-                )
-                .unwrap();
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(config))))
+            Some(Arc::new(crate::test_tls::acceptor(&cert, &[b"http/1.1"])))
         } else {
             None
         };
@@ -4820,6 +4851,21 @@ mod tests {
     }
 
     #[test]
+    fn search_fidelity_cache_separates_quoted_code_and_exclusions() {
+        for (a, b) in [
+            (r#"C++ "operator<<""#, r#"C++ "operator>>""#),
+            (r#"rust "spawn_blocking""#, r#"rust "spawn blocking""#),
+            ("rust -spawn_blocking", "rust -spawn-blocking"),
+        ] {
+            assert_ne!(norm_query(a), norm_query(b));
+        }
+        assert_eq!(
+            norm_query(r#"rust "error   code""#),
+            norm_query(r#"rust "ERROR code""#)
+        );
+    }
+
+    #[test]
     fn norm_query_collapses_variants() {
         assert_eq!(
             norm_query("Rust Async: the Runtime, comparison!"),
@@ -5181,6 +5227,21 @@ mod tests {
             from_page: false,
             tier: 0,
         }
+    }
+
+    #[test]
+    fn quoted_site_does_not_override_a_real_filter() {
+        let mut results = vec![
+            merged("https://example.org/docs/topic"),
+            merged("https://example.org/docs-old/topic"),
+            merged("https://docs.rs/crate"),
+        ];
+        site_filter(
+            r#"intitle:"using site:docs.rs" site:example.org/docs/"#,
+            &mut results,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.org/docs/topic");
     }
 
     #[test]

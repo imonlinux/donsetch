@@ -19,10 +19,10 @@ use std::sync::Arc;
 
 use donsetch::fetch::client::Fetcher;
 use donsetch::profile::BrowserProfile;
-use rustls_pki_types::PrivateKeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
+#[path = "../../src/test_tls.rs"]
+mod test_tls;
 
 /// Env vars are process-global and tokio runs tests in parallel:
 /// two tests setting HTTPS_PROXY concurrently would race each
@@ -46,16 +46,7 @@ async fn run_mitm() -> Mitm {
     let certified = rcgen::generate_simple_self_signed(vec!["console.example".to_string()])
         .expect("self signed");
 
-    // rustls crypto provider: installed once here.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let key_der = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certified.cert.der().clone()], key_der)
-        .expect("server config");
-    server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let acceptor = test_tls::acceptor(&certified, &[b"http/1.1"]);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -93,6 +84,12 @@ async fn run_mitm() -> Mitm {
                     let Ok(tls) = acceptor.accept(tcp).await else {
                         return;
                     };
+                    // An SNI-checking proxy closes the tunnel on a mismatch (#546).
+                    let authority = head_s.split_whitespace().nth(1).unwrap();
+                    let host = authority.rsplit_once(':').unwrap().0;
+                    if tls.get_ref().1.server_name() != Some(host) {
+                        return;
+                    }
                     serve_one(tls).await;
                 } else if head_s.starts_with("GET http://") || head_s.starts_with("POST http://") {
                     // Absolute-form plaintext : respond in the clear.
@@ -222,6 +219,58 @@ async fn fetch_via_intercepting_proxy_fails_honestly_without_ca() {
             || msg.to_lowercase().contains("certificate")
             || msg.contains("untrusted"),
         "honest verification failure expected, got: {msg}"
+    );
+}
+
+// nextest isolates the config and environment for this test. Only the proxy
+// knows console.example. No private-address override or local DNS is needed.
+#[tokio::test]
+async fn remote_dns_matches_connect_to_sni_without_allowing_private_targets() {
+    let dir = crate::sandbox();
+    let mitm = spawn_mitm().await;
+    let ca_path = dir.join("proxy-ca.pem");
+    std::fs::write(&ca_path, &mitm.ca_pem).unwrap();
+    unsafe {
+        std::env::set_var(
+            "HTTPS_PROXY",
+            format!("http://localhost:{}", mitm.addr.port()),
+        );
+        std::env::set_var("NO_PROXY", "");
+        std::env::set_var("DONSETCH_PROXY__REMOTE_DNS", "true");
+        std::env::set_var("DONSETCH_FETCH__ALLOW_PRIVATE_EGRESS", "false");
+        std::env::set_var("SSL_CERT_FILE", ca_path);
+    }
+    let fetcher = Fetcher::new(BrowserProfile::host_default()).unwrap();
+    let url = "https://console.example:8443/page";
+    let doc = fetcher.fetch_persona(url).await.unwrap();
+    let once = fetcher
+        .fetch_once_via(url, &[], None, false, None)
+        .await
+        .unwrap();
+    for out in [doc, once] {
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body, b"through-mitm");
+    }
+    for url in [
+        "https://localhost/",
+        "https://sub.localhost./",
+        "https://10.0.0.5/",
+        "https://[::1]/",
+    ] {
+        assert!(
+            matches!(
+                fetcher.fetch(url).await,
+                Err(donsetch::error::FetchError::Ssrf(_))
+            ),
+            "{url}"
+        );
+    }
+    let seen = mitm.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|head| head.starts_with("CONNECT console.example:8443 ")),
+        "{seen:?}"
     );
 }
 

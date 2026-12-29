@@ -12,6 +12,7 @@ use crate::extract::blocks::Block;
 
 use super::layout::{Line, PageLines};
 use super::tables;
+use std::collections::{BTreeMap, HashSet};
 
 /// Per-document font context, derived from the glyphs themselves.
 #[derive(Clone)]
@@ -23,6 +24,8 @@ pub struct FontCtx {
     /// `None` until [`classify`] has seen the document, and when no typeface
     /// earned it; a line is then judged on its shape alone.
     pub earned: Option<Earned>,
+    /// Page, font and size of the prose in columns: never a heading there.
+    pub prose: HashSet<(usize, u16, u32)>,
 }
 
 pub fn font_ctx(lines: &[&Line]) -> FontCtx {
@@ -50,6 +53,7 @@ pub fn font_ctx(lines: &[&Line]) -> FontCtx {
         body_size,
         ladder,
         earned: None,
+        prose: HashSet::new(),
     }
 }
 
@@ -95,7 +99,6 @@ pub struct Earned {
 /// entry and reads as a paragraph; no text is dropped. The first page is exempt (a
 /// title is often alone in its face), and so are numbered sections.
 fn earned_headings(ordered_by_page: &[Vec<Line>], ctx: &FontCtx) -> Option<Earned> {
-    use std::collections::BTreeMap;
     let mut fonts: BTreeMap<u16, usize> = BTreeMap::new();
     let mut sizes: BTreeMap<u32, usize> = BTreeMap::new();
     for lines in ordered_by_page {
@@ -131,22 +134,76 @@ fn earned_headings(ordered_by_page: &[Vec<Line>], ctx: &FontCtx) -> Option<Earne
     (!earned.fonts.is_empty() || !earned.sizes.is_empty()).then_some(earned)
 }
 
+/// The font and size that set most of each column. A line of a column is as
+/// short as a heading, and larger than the body where small print is most of
+/// the document.
+fn column_prose(pages: &[PageLines], ordered_by_page: &[Vec<Line>]) -> HashSet<(usize, u16, u32)> {
+    let mut prose = HashSet::new();
+    for (page, lines) in pages.iter().zip(ordered_by_page) {
+        if page.columns.is_empty() {
+            continue;
+        }
+        let mut runs: BTreeMap<usize, BTreeMap<(u16, u32), usize>> = BTreeMap::new();
+        for l in lines {
+            if let Some((run, ..)) = page.columns.get(&l.order) {
+                let styles = runs.entry(*run).or_default();
+                *styles.entry((l.font, style_of(l))).or_default() += l.glyphs;
+            }
+        }
+        for styles in runs.values() {
+            if let Some((&(font, size), _)) = styles.iter().max_by_key(|(_, n)| **n) {
+                prose.insert((page.index, font, size));
+            }
+        }
+    }
+    prose
+}
+
 /// Classify the ordered lines of all pages into semantic blocks.
-pub fn classify(pages: &[PageLines], ordered_by_page: &[Vec<Line>], ctx: &FontCtx) -> Vec<Block> {
+pub fn classify(
+    pages: &[PageLines],
+    ordered_by_page: &mut [Vec<Line>],
+    ctx: &FontCtx,
+) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     let n_pages = pages.len();
-    let ctx = &FontCtx {
-        earned: earned_headings(ordered_by_page, ctx),
-        ..ctx.clone()
-    };
+    let mut ctx = ctx.clone();
+    ctx.prose = column_prose(pages, ordered_by_page);
+    ctx.earned = earned_headings(ordered_by_page, &ctx);
+    let ctx = &ctx;
 
     for pi in 0..n_pages {
-        let lines = &ordered_by_page[pi];
-        if lines.is_empty() {
+        if ordered_by_page[pi].is_empty() {
             continue;
         }
         let fusion = pages[pi].fusion.as_ref();
-        classify_page_fused(lines, ctx, n_pages > 1, &mut blocks, fusion);
+        let boundary = blocks.len();
+        // A grid can contain several paragraphs in a single cell.
+        let tables = fusion
+            .map(|f| tables::from_grids(&mut ordered_by_page[pi], &f.grids))
+            .unwrap_or_default();
+        let lines = &ordered_by_page[pi];
+        let mut start = 0;
+        for table in tables {
+            classify_page_fused(
+                &lines[start..table.start],
+                ctx,
+                n_pages > 1,
+                &mut blocks,
+                fusion,
+            );
+            blocks.push(table.block);
+            start = table.start + table.len;
+        }
+        classify_page_fused(&lines[start..], ctx, n_pages > 1, &mut blocks, fusion);
+        if pi > 0
+            && pages[pi - 1].index + 1 == pages[pi].index
+            && let Some(prev) = ordered_by_page[pi - 1].last()
+            && prev.font == lines[0].font
+            && (prev.size - lines[0].size).abs() <= 0.9
+        {
+            merge_continuation(&mut blocks, boundary);
+        }
         if crate::config::cfg().debug.pdf {
             crate::diag!(
                 "[classify] page {pi}/{} done ({} blocks)",
@@ -156,8 +213,6 @@ pub fn classify(pages: &[PageLines], ordered_by_page: &[Vec<Line>], ctx: &FontCt
         }
     }
 
-    // Cross-page paragraph continuation.
-    merge_continuations(&mut blocks);
     blocks
 }
 
@@ -210,28 +265,33 @@ fn classify_page_fused(
 
         // List item run?
         if let Some((marker, rest)) = list_marker(&line.text) {
-            let ordered = marker.0;
-            let mut items = vec![rest.to_string()];
+            let ordered = marker.is_some();
+            let mut items = vec![item_text(marker, rest)];
             let mut j = i + 1;
             // following lines: same list (marker), continuation (indent),
             while j < lines.len() {
                 let l2 = &lines[j];
-                if breaks_band(line, l2) {
+                if breaks_band(line, l2) || l2.mono || is_heading(l2, ctx) {
                     break;
                 }
                 if let Some((m2, rest2)) = list_marker(&l2.text) {
-                    if m2.0 == ordered {
-                        items.push(rest2.to_string());
+                    if m2.is_some() == ordered {
+                        items.push(item_text(m2, rest2));
                         j += 1;
                         continue;
                     }
                     break;
                 }
-                // continuation line: indented relative to the marker column
-                if l2.x0 > line.x0 + 0.5 && !l2.mono && gap_ok(&lines[j - 1], l2) {
+                // continuation line: indented relative to the marker column,
+                // or the rest of a split word
+                let prev = &lines[j - 1];
+                if prev.hyphen.is_some() || l2.x0 > line.x0 + 0.5 && gap_ok(prev, l2) {
                     if let Some(last) = items.last_mut() {
-                        last.push(' ');
-                        last.push_str(l2.text.trim());
+                        let next = l2.text.trim();
+                        if lines[j - 1].hyphen.is_none() {
+                            last.push_str(join_separator(last, next));
+                        }
+                        last.push_str(next);
                     }
                     j += 1;
                     continue;
@@ -240,6 +300,7 @@ fn classify_page_fused(
             }
             blocks.push(Block::List {
                 ordered,
+                literal_markers: ordered,
                 items,
                 link_density: 0.0,
                 path: Vec::new(),
@@ -290,12 +351,12 @@ fn emit_paragraph(run: &[Line], blocks: &mut Vec<Block>) {
         return;
     }
     let mut md = String::new();
-    for l in run.iter() {
+    for (i, l) in run.iter().enumerate() {
         let t = l.text.trim();
         if t.is_empty() {
             continue;
         }
-        if !md.is_empty() {
+        if !md.is_empty() && run[i - 1].hyphen.is_none() {
             md.push_str(join_separator(&md, t));
         }
         md.push_str(t);
@@ -351,11 +412,15 @@ fn continue_paragraph(prev: &Line, next: &Line, ctx: &FontCtx, multi_page: bool)
     if next.mono || prev.mono {
         return false;
     }
+    // The rest of a split word, at the head of the next column.
+    if prev.hyphen.is_some() && next.y1 < prev.y0 {
+        return true;
+    }
     if list_marker(&next.text).is_some() {
         return false;
     }
     if multi_page && next.page != prev.page {
-        return false; // page break: merge handled by merge_continuations
+        return false; // page break: merge handled by merge_continuation
     }
     let size_delta = (next.size - prev.size).abs();
     if size_delta > 0.35 * ctx.body_size.max(1.0) {
@@ -374,18 +439,19 @@ fn continue_paragraph(prev: &Line, next: &Line, ctx: &FontCtx, multi_page: bool)
 }
 
 /// Detect a leading list marker (unicode bullet or enum). Returns
-/// (ordered?, rest-text).
-fn list_marker(text: &str) -> Option<((bool,), &str)> {
+/// (enum marker, rest-text). A bullet is typography, so its marker is None;
+/// an enum is the document's own reference ("article 1.2").
+fn list_marker(text: &str) -> Option<(Option<&str>, &str)> {
     let t = text.trim_start();
     let mut ch_it = t.chars();
     let c0 = ch_it.next()?;
     if matches!(c0, '•' | '●' | '‣' | '∙' | '▪' | '·' | '⁃') {
         let rest = ch_it.as_str().trim_start();
-        return Some(((false,), rest));
+        return Some((None, rest));
     }
     // dash bullets only when followed by a space
     if (c0 == '-' || c0 == '*') && ch_it.as_str().starts_with(' ') {
-        return Some(((false,), ch_it.as_str().trim()));
+        return Some((None, ch_it.as_str().trim()));
     }
     // numbered / lettered enums: "1." "1)" "(a)" "a." "(iv)" at start
     for (re, _ord) in [
@@ -397,11 +463,21 @@ fn list_marker(text: &str) -> Option<((bool,), &str)> {
         if let Some(end) = match_prefix(t, re) {
             let rest = t[end..].trim_start();
             if !rest.is_empty() {
-                return Some(((true,), rest));
+                return Some((Some(&t[..end]), rest));
             }
         }
     }
     None
+}
+
+/// Emit an enum verbatim, with a Markdown bullet if it cannot open
+/// a list itself. Unordered lists get their bullets from the renderer.
+fn item_text(marker: Option<&str>, rest: &str) -> String {
+    match marker {
+        Some(marker) if marker.starts_with('(') => format!("- {marker} {rest}"),
+        Some(marker) => format!("{marker} {rest}"),
+        None => rest.to_string(),
+    }
 }
 
 /// Cheap prefix-match against the tiny enum regex set. Returns the
@@ -515,7 +591,7 @@ pub fn is_heading(l: &Line, ctx: &FontCtx) -> bool {
 /// Does the line look like a heading: size ladder + weight + typography signals.
 fn heading_shape(l: &Line, ctx: &FontCtx) -> bool {
     let t = l.text.trim();
-    if t.len() > 140 {
+    if t.len() > 140 || ctx.prose.contains(&(l.page, l.font, style_of(l))) {
         return false;
     }
     // A line that starts with a list marker is a list item. Never a
@@ -638,7 +714,7 @@ fn heading_level(l: &Line, ctx: &FontCtx) -> u8 {
         // rank by position in ladder
         for (rank, &s) in ctx.ladder.iter().enumerate() {
             if (l.size - s).abs() < 0.5 {
-                level = (rank as u8 + 1).min(6);
+                level = (rank + 1).min(6) as u8;
                 break;
             }
         }
@@ -699,35 +775,31 @@ fn numbered_depth(t: &str) -> Option<usize> {
 
 /// Merge a trailing paragraph of a page with a leading paragraph of the
 /// next page when the fonts agree and the text flows.
-fn merge_continuations(blocks: &mut Vec<Block>) {
-    let mut i = 0;
-    while i + 1 < blocks.len() {
-        let merge_md = {
-            let (a, b) = (&blocks[i], &blocks[i + 1]);
-            match (a, b) {
-                (Block::Para { md: ma, .. }, Block::Para { md: mb, .. }) => {
-                    // Heuristic: join when `a` doesn't end like a paragraph
-                    // end (no sentence-final punctuation) OR `mb` starts
-                    // lowercase. (kept conservative)
-                    let a_open = !ma.trim_end().ends_with(['.', '!', '?', ':', ';']);
-                    let b_lower = mb.chars().next().map(|c| c.is_lowercase()).unwrap_or(false);
-                    if a_open || b_lower {
-                        Some(format!("{} {}", ma.trim_end(), mb.trim_start()))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        };
-        if let Some(md) = merge_md {
-            if let Some(Block::Para { md: ma, .. }) = blocks.get_mut(i) {
-                *ma = md;
-            }
-            blocks.remove(i + 1);
-        } else {
-            i += 1;
-        }
+fn merge_continuation(blocks: &mut Vec<Block>, boundary: usize) {
+    let (before, after) = blocks.split_at_mut(boundary);
+    let (Some(Block::Para { md: left, .. }), Some(Block::Para { md: right, .. })) =
+        (before.last_mut(), after.first())
+    else {
+        return;
+    };
+    if !left.ends_with(['.', '!', '?', ':', ';', '。', '！', '？'])
+        || right.starts_with(char::is_lowercase)
+    {
+        left.push_str(join_separator(left, right));
+        left.push_str(right);
+        blocks.remove(boundary);
+    }
+}
+
+#[cfg(test)]
+mod list_marker_tests {
+    use super::*;
+
+    /// The views find an item by "2. ", so a printed tab becomes a space.
+    #[test]
+    fn a_tab_after_the_marker_becomes_a_space() {
+        let (marker, rest) = list_marker("2.\tSecond item").unwrap();
+        assert_eq!(item_text(marker, rest), "2. Second item");
     }
 }
 
@@ -759,6 +831,7 @@ mod diagram_row_tests {
             font: 0,
             glyphs: 20,
             order: 0,
+            hyphen: None,
             page: 0,
         }
     }
@@ -768,6 +841,7 @@ mod diagram_row_tests {
             body_size: 10.0,
             ladder: vec![14.0],
             earned: None,
+            prose: HashSet::new(),
         }
     }
 
@@ -840,6 +914,7 @@ mod earned_heading_tests {
             font,
             glyphs,
             order: 0,
+            hyphen: None,
             page,
         }
     }
@@ -861,6 +936,7 @@ mod earned_heading_tests {
             body_size: 10.0,
             ladder: vec![14.0, 20.0],
             earned: None,
+            prose: HashSet::new(),
         }
     }
 

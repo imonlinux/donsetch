@@ -255,6 +255,18 @@ unsafe extern "C" {
     pub fn FPDFPage_CountObjects(page: FpdfPage) -> c_int;
     pub fn FPDFPage_GetObject(page: FpdfPage, index: c_int) -> FpdfPageobject;
     pub fn FPDFPageObj_GetType(object: FpdfPageobject) -> c_int;
+    pub fn FPDFPageObj_GetBounds(
+        object: FpdfPageobject,
+        left: *mut c_float,
+        bottom: *mut c_float,
+        right: *mut c_float,
+        top: *mut c_float,
+    ) -> c_int;
+    pub fn FPDFPath_GetDrawMode(
+        path: FpdfPageobject,
+        fillmode: *mut c_int,
+        stroke: *mut c_int,
+    ) -> c_int;
     pub fn FPDFImageObj_GetRenderedBitmap(
         document: FpdfDocument,
         page: FpdfPage,
@@ -294,6 +306,8 @@ unsafe extern "C" {
         form_info: *mut FpdfFormfillInfo,
     ) -> FpdfFormhandle;
     pub fn FPDFDOC_ExitFormFillEnvironment(form_handle: FpdfFormhandle);
+    pub fn FORM_OnAfterLoadPage(page: FpdfPage, handle: FpdfFormhandle);
+    pub fn FORM_OnBeforeClosePage(page: FpdfPage, handle: FpdfFormhandle);
     pub fn FPDFPage_GetAnnotCount(page: FpdfPage) -> c_int;
     pub fn FPDFPage_GetAnnot(page: FpdfPage, index: c_int) -> FpdfAnnotation;
     pub fn FPDFPage_CloseAnnot(annot: FpdfAnnotation);
@@ -301,6 +315,7 @@ unsafe extern "C" {
     pub fn FPDFAnnot_GetRect(annot: FpdfAnnotation, rect: *mut FsRect) -> c_int;
     pub fn FPDFAnnot_GetFormFieldType(handle: FpdfFormhandle, annot: FpdfAnnotation) -> c_int;
     pub fn FPDFAnnot_GetFormFieldFlags(handle: FpdfFormhandle, annot: FpdfAnnotation) -> c_int;
+    pub fn FPDFAnnot_IsChecked(handle: FpdfFormhandle, annot: FpdfAnnotation) -> c_int;
     pub fn FPDFAnnot_GetFormFieldName(
         handle: FpdfFormhandle,
         annot: FpdfAnnotation,

@@ -120,17 +120,38 @@ impl RequestAllowance {
         )
     }
     pub fn take(&self, source: &str) -> bool {
+        self.take_n(source, 1)
+    }
+    /// Atomically take `count` credits (preferring this source's initial
+    /// reservation before drawing from the shared pool). Returns `false`
+    /// without mutating counters if fewer than `count` credits remain.
+    pub fn take_n(&self, source: &str, count: usize) -> bool {
+        if count == 0 {
+            return true;
+        }
         let mut initial = self
             .initial
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(credit) = initial.get_mut(super::egress::health_key(source))
-            && *credit > 0
-        {
-            *credit -= 1;
-            return true;
+        let key = super::egress::health_key(source);
+        let have_initial = initial.get(key).copied().unwrap_or(0);
+        let from_initial = have_initial.min(count);
+        let from_shared = count - from_initial;
+        if from_shared > 0 && !self.reserve(from_shared) {
+            return false;
         }
-        self.reserve(1)
+        if from_initial > 0
+            && let Some(credit) = initial.get_mut(key)
+        {
+            *credit -= from_initial;
+        }
+        true
+    }
+    pub fn refund(&self, count: usize) {
+        if count > 0 {
+            self.remaining
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     pub fn release(&self, source: &str) {
         let mut initial = self
@@ -625,14 +646,8 @@ pub(super) async fn engine_task_with_budget(
     }
     let scoped = super::query::compile(&query).site;
     if let Some(site) = &scoped {
-        let (site, path) = super::query::site_scope(site);
-        let site = site.trim_start_matches("www.");
         hits.retain(|hit| {
-            url::Url::parse(&hit.url).ok().is_some_and(|u| {
-                u.host_str()
-                    .is_some_and(|host| host == site || host.ends_with(&format!(".{site}")))
-                    && super::query::site_path_matches(&u, path)
-            })
+            url::Url::parse(&hit.url).is_ok_and(|url| super::query::site_matches(&url, site))
         });
     }
     let mut thin = hits.len() < if scoped.is_some() { 1 } else { 3 };
@@ -1514,19 +1529,7 @@ mod tests {
         let bundle = crate::paths::cache_dir().join("owned-serp-ca.pem");
         std::fs::write(&bundle, cert.cert.pem()).unwrap();
         unsafe { std::env::set_var("SSL_CERT_FILE", &bundle) };
-        let mut tls_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![rustls_pki_types::CertificateDer::from(
-                    cert.cert.der().to_vec(),
-                )],
-                rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
-                    cert.signing_key.serialize_der(),
-                )),
-            )
-            .unwrap();
-        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls_config));
+        let acceptor = crate::test_tls::acceptor(&cert, &[b"http/1.1"]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = crate::egress::proxy::Proxy::parse(&format!(
             "http://{}",
@@ -1700,20 +1703,8 @@ mod tests {
         std::fs::write(&bundle, cert.cert.pem()).unwrap();
         unsafe { std::env::set_var("SSL_CERT_FILE", &bundle) };
 
-        let mut tls_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![rustls_pki_types::CertificateDer::from(
-                    cert.cert.der().to_vec(),
-                )],
-                rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
-                    cert.signing_key.serialize_der(),
-                )),
-            )
-            .unwrap();
-        // Advertise BOTH h2 and http/1.1 so we prove Yahoo explicitly chooses HTTP/1.1.
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls_config));
+        // Offer both protocols to prove Yahoo selects HTTP/1.1.
+        let acceptor = crate::test_tls::acceptor(&cert, &[b"h2", b"http/1.1"]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = crate::egress::proxy::Proxy::parse(&format!(
             "http://{}",

@@ -866,7 +866,7 @@ pub(super) enum LinkMode {
 pub(super) fn link_mode(args: &Value) -> LinkMode {
     match args.get("links") {
         Some(Value::Bool(true)) => LinkMode::Urls,
-        Some(Value::String(mode)) if mode == "urls" => LinkMode::Urls,
+        Some(Value::String(mode)) if mode == "urls" || mode == "true" => LinkMode::Urls,
         Some(Value::String(mode)) if mode == "handles" => LinkMode::Handles,
         _ => LinkMode::Off,
     }
@@ -1370,6 +1370,7 @@ async fn fetch_single_inner(
     let mut yt_available_tracks: Vec<String> = Vec::new();
     let mut yt_extracted: Option<extract::Extracted> = None;
     if !no_adapter
+        && tier2_mode != CallTier2::Force
         && crate::config::cfg().fetch.adapters
         && crate::adapters::youtube::video_id(&parsed_url).is_some()
         && let Ok(yt_proxy) = call.route.proxy_for(&orig_url)
@@ -1446,7 +1447,12 @@ async fn fetch_single_inner(
     // Bind the take() result first: a lock guard in the if-let
     // scrutinee would live across the .await below and make the
     // future !Send.
-    let prewarm_entry = if yt_extracted.is_none() && !is_pdf_url {
+    let prewarm_entry = if yt_extracted.is_none()
+        && !is_pdf_url
+        && !since_last
+        && !explicit_lang
+        && tier2_mode != CallTier2::Force
+    {
         daemon
             .searcher
             .prewarms()
@@ -1474,6 +1480,7 @@ async fn fetch_single_inner(
         && yt_extracted.is_none()
         && !since_last
         && !no_adapter
+        && tier2_mode != CallTier2::Force
         && crate::config::cfg().fetch.adapters
         && crate::adapters::reddit_thread::is_reddit_thread_url(&url)
         && let Some((cached_out, rep)) =
@@ -1489,9 +1496,9 @@ async fn fetch_single_inner(
     }
 
     // A render already answered this URL inside its learned per-host window:
-    // serve it in microseconds and report its age. `since_last`, sub-hops, PDFs,
-    // and proxied reads (which may target a different egress/region) bypass the
-    // direct-only render cache.
+    // serve it in microseconds and report its age. `since_last`, `tier2="force"`,
+    // sub-hops, PDFs, and proxied reads (which may target a different egress/region)
+    // bypass the direct-only render cache.
     let mut rendered_age: Option<u64> = None;
     let direct_route = call.route.proxy_for(&url).ok().flatten().is_none();
     if out.is_none()
@@ -1501,7 +1508,7 @@ async fn fetch_single_inner(
         && !explicit_lang
         && direct_route
         && crate::config::cfg().browser.tier != crate::config::BrowserTier::Off
-        && tier2_mode != CallTier2::Off
+        && tier2_mode == CallTier2::Auto
         && args.get("_noscript_hop").is_none()
     {
         let ceiling = crate::config::cfg().browser.render_ttl_secs;
@@ -2124,10 +2131,14 @@ async fn fetch_single_inner(
         };
         match extract::extract_off_worker(&o.body, &ct, &o.url, &read_opts).await {
             Ok(mut e) => {
-                if not_the_page(&e.markdown, o) {
-                    e.thin = true;
-                } else {
-                    e.markdown = strip_metric_tables(&e.markdown);
+                // A parsed PDF can legitimately contain a table of field
+                // names or instructions for signing in to a website.
+                if e.pdf_pages.is_none() {
+                    if not_the_page(&e.markdown, o) {
+                        e.thin = true;
+                    } else {
+                        e.markdown = strip_metric_tables(&e.markdown);
+                    }
                 }
                 final_url = o.url.clone();
                 final_ex = Some(e);
@@ -2260,7 +2271,7 @@ async fn fetch_single_inner(
     // its structure at extraction: authoritative for an HTML read. The text
     // heuristics below stand in only where no verdict exists, and a
     // verdict of content overrides them (a short real page is content).
-    let page_verdict = final_ex.as_ref().and_then(|e| e.page);
+    let mut page_verdict = final_ex.as_ref().and_then(|e| e.page);
     let mut page_content = page_verdict.is_some_and(|v| v.is_content());
     let shell_text = status_2xx
         && !is_pdf_content
@@ -2271,6 +2282,7 @@ async fn fetch_single_inner(
     // honestly, not serve.
     let verified = out.as_ref().is_some_and(|o| o.verified);
     let challenge_text = status_2xx
+        && !is_pdf_content
         && !verified
         && final_ex
             .as_ref()
@@ -2327,7 +2339,8 @@ async fn fetch_single_inner(
             .is_some_and(|o| crate::detect::substance::login_redirect(&url, &o.url));
     let mut auth_gate = login_redirected
         || page_verdict == Some(crate::detect::substance::Verdict::AuthGate)
-        || (page_verdict.is_none()
+        || (!is_pdf_content
+            && page_verdict.is_none()
             && out
                 .as_ref()
                 .map(|o| crate::detect::walls::auth_shell(&o.body))
@@ -2408,12 +2421,12 @@ async fn fetch_single_inner(
                     }
                     let rendered_login =
                         crate::detect::substance::login_redirect(&url, &rendered_out.url);
-                    let rendered_pv = e.page;
-                    page_content = rendered_pv.is_some_and(|v| v.is_content());
+                    page_verdict = e.page;
+                    page_content = page_verdict.is_some_and(|v| v.is_content());
                     login_redirected = rendered_login;
                     auth_gate = rendered_login
-                        || rendered_pv == Some(crate::detect::substance::Verdict::AuthGate)
-                        || (rendered_pv.is_none()
+                        || page_verdict == Some(crate::detect::substance::Verdict::AuthGate)
+                        || (page_verdict.is_none()
                             && crate::detect::walls::auth_shell(&rendered_out.body));
                     final_fetch = rendered_out.alpn.clone();
                     final_status = rendered_out.status;
@@ -2423,10 +2436,10 @@ async fn fetch_single_inner(
                         daemon.state.lock().await.note_browser_shell_rescue(&host);
                     }
                     out = Some(rendered_out);
+                    shell_like = e.thin;
                     final_ex = Some(e);
                     extraction_wall = None;
                     wall_like = false;
-                    shell_like = false;
                 }
                 Err(extract::ExtractError::Wall(v)) => {
                     extraction_wall = Some(v);
@@ -2540,13 +2553,9 @@ async fn fetch_single_inner(
     // content, whatever produced it. The failure is "walled" so the
     // optional unlocker can engage instead of the agent trusting
     // navigation boilerplate.
-    if let Some((msg, kind, action)) = content_fail(
-        &ex.markdown,
-        &url,
-        final_status,
-        verified,
-        ex.page.is_some(),
-    ) {
+    if let Some((msg, kind, action)) =
+        content_fail(&ex, &url, final_status, verified, ex.page.is_some())
+    {
         return tool_error_structured(
             msg,
             kind,
@@ -2615,7 +2624,7 @@ async fn fetch_single_inner(
     // The document is whole here; the view projects it. OCR text joins the
     // document first, so every view (a probe, focus) searches it too.
     let mut ex = ex;
-    let document = ex.markdown.clone();
+    let original_len = ex.markdown.len();
     let ocr_state = if image_text {
         let (section, state) = image_ocr(daemon, &ex.images).await;
         ex.markdown.push_str(&section);
@@ -2623,27 +2632,19 @@ async fn fetch_single_inner(
     } else {
         None
     };
-    let incomplete = ex
-        .partial
-        .as_ref()
-        .map(|p| match p.items_total {
-            Some(total) => format!("{}: {} of {total} items loaded", p.reason, p.items_found),
-            None => format!("{}: {} items loaded", p.reason, p.items_found),
-        })
-        .or_else(|| {
-            ex.next_offset.map(|_| {
-                format!("the document is longer than the {DOCUMENT_MAX_CHARS}-char read limit")
-            })
-        });
+    let incomplete = incomplete_reason(&ex);
     let replayed = final_fetch == REPLAY;
     let rendered = extract::view::render_with_lang(
-        &ex.markdown,
+        ex.view_source(&view),
         &view,
         incomplete.as_deref(),
         Some(&ex.lang),
         replayed,
     );
-    ex.markdown = rendered.text;
+    // History compares the source without optional image OCR. Reuse the
+    // extraction buffer instead of copying the entire page for each view.
+    let mut document = std::mem::replace(&mut ex.markdown, rendered.text);
+    document.truncate(original_len);
     ex.next_offset = rendered.next_offset;
     ex.tokens_est = ex.markdown.len() / 4;
 
@@ -2702,10 +2703,11 @@ async fn fetch_single_inner(
         } else if !yt_available_tracks.is_empty() {
             sc["transcript_available"] = json!(yt_available_tracks);
         }
-        if let Some(next) = out
-            .as_ref()
-            .filter(|o| o.verdict == Verdict::ContentOk && adapter_used.is_none())
-            .and_then(|o| next_page(&o.body, &o.url))
+        if ex.pdf_pages.is_none()
+            && let Some(next) = out
+                .as_ref()
+                .filter(|o| o.verdict == Verdict::ContentOk && adapter_used.is_none())
+                .and_then(|o| next_page(&o.body, &o.url))
         {
             sc["next_page"] = json!(next.url);
             sc["next_page_kind"] = json!(next.kind);
@@ -2754,6 +2756,8 @@ async fn fetch_single_inner(
             markdown: &document,
             title: ex.title.as_deref(),
             complete: incomplete.is_none() && !ex.thin,
+            is_probe: rendered.status == "probe",
+            offset: view.offset,
         },
         since_last,
     );
@@ -3484,6 +3488,20 @@ fn tier2_reserve_ms(daemon: &Arc<Daemon>, host: &str) -> u64 {
     cfg.deadline_floor_ms + tier.launch_ms_worst()
 }
 
+/// Decide completeness before a reading view replaces the source offset.
+fn incomplete_reason(ex: &extract::Extracted) -> Option<String> {
+    ex.partial
+        .as_ref()
+        .map(|p| match p.items_total {
+            Some(total) => format!("{}: {} of {total} items loaded", p.reason, p.items_found),
+            None => format!("{}: {} items loaded", p.reason, p.items_found),
+        })
+        .or_else(|| {
+            ex.next_offset
+                .map(|_| "the document exceeded the read limit".to_string())
+        })
+}
+
 /// The optional unlocker (Bright Data Web Unlocker): when a local fetch hits a
 /// hard wall (Challenge/Blocked), hand the URL to the paid API once. Opt-in via
 /// `donsetch keys add unlocker <key>`; no key = inert, returns None. A challenge
@@ -3556,16 +3574,22 @@ pub(super) async fn try_bypass(
     let failure = if ex.blocks_total == 0 || ex.markdown.trim().is_empty() {
         Some("unlocker returned no extracted content".to_string())
     } else {
-        content_fail(&ex.markdown, url, outcome.status, false, false).map(|(msg, _, _)| msg)
+        content_fail(&ex, url, outcome.status, false, false).map(|(msg, _, _)| msg)
     };
     if let Some(msg) = failure {
         crate::fetch::bypass::invalidate_cached(&cache_dir, url, cfg.render);
         trace.step("bypass", "unlocker", &msg, t0.elapsed().as_millis());
         return None;
     }
-    // The unlocker returns the whole page; the caller's view is still the
-    // caller's view. Apply the same projection every local read gets.
-    let rendered = extract::view::render(&ex.markdown, view, None);
+    // The provider may have delivered a full response that extraction
+    // could only read in part. Missing terms then remain unverified.
+    let rendered = extract::view::render_with_lang(
+        ex.view_source(view),
+        view,
+        incomplete_reason(&ex).as_deref(),
+        Some(&ex.lang),
+        false,
+    );
     ex.markdown = rendered.text;
     ex.next_offset = rendered.next_offset;
     ex.tokens_est = ex.markdown.len() / 4;
@@ -3758,42 +3782,48 @@ fn looks_like_shell_text(markdown: &str) -> bool {
     ident * 100 / tokens.len() >= 40
 }
 
-/// Positive content tests (#282): a challenge interstitial or a
-/// chrome-only shell that made it through as "some text" is not
-/// content. Returns the honest failure for the extracted shape, or
-/// None when the text is real content. A `verified` body (the fetch layer's
-/// contract found content) is not failed on bot-wall words alone.
-/// The page a failed fetch class or a locale picker really is. The extractor
-/// can read data the visible page does not carry (a shell's server-rendered
-/// JSON), so a shell whose extraction is a real document stays content; a
-/// short shell or a failed contract is not the page, and neither is a
-/// country/currency picker the site served instead.
 /// Remove vertical key/value metric tables (a WAF quota blob fused beside a
 /// real page) from a document that is otherwise prose. The table is noise the
 /// page never showed a reader; the prose is what they came for.
+/// Authored documentation tables (e.g. `| Parameter | Default |` or prose
+/// descriptions in column 2) are preserved intact.
 fn strip_metric_tables(markdown: &str) -> String {
     if crate::extract::metric_table(markdown) {
         return markdown.to_string();
     }
     fn flush<'a>(block: &mut Vec<&'a str>, out: &mut Vec<&'a str>) {
-        let metric = block
+        let authored_header = block
             .iter()
-            .filter(|line| line.trim_start().starts_with('|'))
-            .filter(|line| {
-                let cells: Vec<&str> = line
+            .find(|line| line.trim_start().starts_with('|'))
+            .is_some_and(|first| {
+                let cells: Vec<&str> = first
                     .trim()
                     .trim_matches('|')
                     .split('|')
                     .map(str::trim)
                     .collect();
                 cells.len() == 2
+                    && !crate::extract::is_metric_kv_row(&cells)
                     && cells[0]
                         .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                    && cells[0].chars().any(|c| c == '_')
-            })
-            .count()
-            >= 3;
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
+            });
+        let metric = !authored_header
+            && block
+                .iter()
+                .filter(|line| line.trim_start().starts_with('|'))
+                .filter(|line| {
+                    let cells: Vec<&str> = line
+                        .trim()
+                        .trim_matches('|')
+                        .split('|')
+                        .map(str::trim)
+                        .collect();
+                    crate::extract::is_metric_kv_row(&cells)
+                })
+                .count()
+                >= 3;
         if !metric {
             out.append(block);
         }
@@ -3826,13 +3856,19 @@ fn not_the_page(markdown: &str, outcome: &crate::fetch::client::FetchOutcome) ->
         || donsetch_fetch::contract::locale_picker_text(markdown)
 }
 
+/// Reject interstitials that survived extraction. A verified page can
+/// discuss bot walls, and a PDF can print the instructions verbatim.
 fn content_fail(
-    markdown: &str,
+    ex: &extract::Extracted,
     url: &str,
     status: u16,
     verified: bool,
     has_verdict: bool,
 ) -> Option<(String, &'static str, &'static str)> {
+    if ex.pdf_pages.is_some() {
+        return None;
+    }
+    let markdown = &ex.markdown;
     if let Some(wall) = crate::detect::walls::text_wall(markdown)
         && !(verified && matches!(wall, Verdict::Challenge(_) | Verdict::Blocked))
     {
@@ -4044,6 +4080,10 @@ pub(super) struct PageFacts<'a> {
     title: Option<&'a str>,
     /// Full page was rendered (not cut by pagination).
     complete: bool,
+    /// True when the response is a `must_contain` probe rather than page text.
+    is_probe: bool,
+    /// Pagination offset of the returned view (`0` for the first chunk).
+    offset: usize,
 }
 
 pub(super) fn apply_page_history(
@@ -4053,11 +4093,13 @@ pub(super) fn apply_page_history(
     facts: PageFacts<'_>,
     since_last: bool,
 ) {
-    let (ex_fingerprint, ex_markdown, ex_title, complete) = (
+    let (ex_fingerprint, ex_markdown, ex_title, complete, is_probe, offset) = (
         facts.fingerprint,
         facts.markdown,
         facts.title,
         facts.complete,
+        facts.is_probe,
+        facts.offset,
     );
     let Some(fp) = ex_fingerprint else {
         // No fingerprint: nothing about this read is change-trackable
@@ -4065,7 +4107,9 @@ pub(super) fn apply_page_history(
         // instead of omitting it; a since_last check additionally gets
         // the note, since a full page would otherwise read as if the
         // check had run.
-        if let Some(sc) = res.pointer_mut("/structuredContent") {
+        if let Some(sc) = res.pointer_mut("/structuredContent")
+            && (since_last || !is_probe)
+        {
             sc["changed"] = json!("no_baseline");
         }
         if since_last
@@ -4108,12 +4152,11 @@ pub(super) fn apply_page_history(
         ),
         Some(p) if complete && p.text.is_some() => {
             let old = p.text.as_deref().unwrap_or("");
-            let kind = crate::pages::history::classify_change(old, ex_markdown);
-            let delta = crate::pages::history::section_delta_report(old, ex_markdown);
-            let excerpt = crate::pages::history::changed_excerpt(old, ex_markdown, 2_000);
+            let (kind, delta, excerpt) =
+                crate::pages::history::compare(old, ex_markdown, since_last);
             (
                 kind.label().to_string(),
-                Some(delta),
+                delta,
                 excerpt,
                 now_unix().saturating_sub(p.at),
             )
@@ -4192,7 +4235,7 @@ pub(super) fn apply_page_history(
                 }
             }
         }
-    } else if changed != "new" && !ex_markdown.starts_with("probe: ") {
+    } else if changed != "new" && !is_probe && offset == 0 {
         // A change note in the content: ONE line, never the delta
         // body. The section-level diff belongs to `since_last` (and
         // to structuredContent.changed_sections); the unasked prepend
@@ -4224,11 +4267,11 @@ pub(super) fn apply_page_history(
     // Change state affects the next model decision. Opaque fingerprints and
     // observation age are client diagnostics.
     if let Some(sc) = res.pointer_mut("/structuredContent") {
-        if since_last || !ex_markdown.starts_with("probe: ") {
+        if since_last || !is_probe {
             sc["changed"] = json!(changed);
         }
         if let Some(d) = &delta
-            && (since_last || !ex_markdown.starts_with("probe: "))
+            && (since_last || !is_probe)
         {
             sc["changed_sections"] = json!(d);
         }
@@ -4594,6 +4637,20 @@ mod bypass_content_tests {
                         .unwrap()
                         .contains("Reliable delivery")
                 );
+                // Simulate hitting the document limit before projection. The
+                // phrase is absent in the prefix and present in the complete page.
+                for (limit, verdict) in [(200, "unverified"), (16_000, "match")] {
+                    let (mut opts, view) =
+                        fetch_view(&json!({"must_contain": "stale pending operation"})).unwrap();
+                    opts.max_chars = Some(limit);
+                    let reply = try_bypass(&daemon, &url, &opts, &view, &mut trace)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        reply["structuredContent"]["must_contain"]["verdict"], verdict,
+                        "{reply}"
+                    );
+                }
             } else {
                 // The fixture listener is gone: a stale cache would return Ok.
                 assert!(
@@ -4730,6 +4787,8 @@ mod page_history_signal_tests {
                 markdown: "body",
                 title: Some("T"),
                 complete: true,
+                is_probe: false,
+                offset: 0,
             },
             true,
         );
@@ -4760,6 +4819,8 @@ mod page_history_signal_tests {
                 markdown: "body",
                 title: Some("T"),
                 complete: true,
+                is_probe: false,
+                offset: 0,
             },
             true,
         );
@@ -4800,6 +4861,8 @@ mod page_history_signal_tests {
                     markdown: "body of the page",
                     title: Some("T"),
                     complete: true,
+                    is_probe: false,
+                    offset: 0,
                 },
                 true,
             );
@@ -4857,6 +4920,8 @@ mod page_history_signal_tests {
                     markdown: body,
                     title: Some("T"),
                     complete: true,
+                    is_probe: false,
+                    offset: 0,
                 },
                 false,
             );
@@ -4880,6 +4945,92 @@ mod page_history_signal_tests {
             "got: {text}"
         );
         assert!(!text.contains("changed since last fetch"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn page_history_does_not_inject_change_banner_into_probes_or_resumed_chunks() {
+        let daemon = Arc::new(Daemon::new().await.unwrap());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let url = format!("https://x.test/probe-offset-{unique}");
+        let fp1 = crate::pages::history::PageHistory::fingerprint("## A\n\none");
+        let fp2 = crate::pages::history::PageHistory::fingerprint("## A\n\ntwo");
+        let mut first = json!({
+            "content": [{"type": "text", "text": "# T\nhttps://x.test/\n\n## A\n\none"}],
+            "structuredContent": {"ok": true},
+        });
+        apply_page_history(
+            &daemon,
+            &mut first,
+            &url,
+            PageFacts {
+                fingerprint: Some(&fp1),
+                markdown: "## A\n\none",
+                title: Some("T"),
+                complete: true,
+                is_probe: false,
+                offset: 0,
+            },
+            false,
+        );
+
+        // Probe read on changed document: no banner and no changed/changed_sections clutter.
+        let mut probe_res = json!({
+            "content": [{"type": "text", "text": "must_contain (1/1 matched):\n\n[MATCH] \"two\""}],
+            "structuredContent": {"ok": true, "read_status": "probe"},
+        });
+        apply_page_history(
+            &daemon,
+            &mut probe_res,
+            &url,
+            PageFacts {
+                fingerprint: Some(&fp2),
+                markdown: "## A\n\ntwo",
+                title: Some("T"),
+                complete: true,
+                is_probe: true,
+                offset: 0,
+            },
+            false,
+        );
+        let probe_text = probe_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            probe_text.starts_with("must_contain"),
+            "probe must not get a change banner: {probe_text}"
+        );
+        assert!(probe_res["structuredContent"].get("changed").is_none());
+        assert!(
+            probe_res["structuredContent"]
+                .get("changed_sections")
+                .is_none()
+        );
+
+        // Resumed pagination chunk (offset > 0) on changed document: no banner prepended mid-doc.
+        let fp3 = crate::pages::history::PageHistory::fingerprint("## A\n\nthree");
+        let mut chunk_res = json!({
+            "content": [{"type": "text", "text": "continuation chunk"}],
+            "structuredContent": {"ok": true},
+        });
+        apply_page_history(
+            &daemon,
+            &mut chunk_res,
+            &url,
+            PageFacts {
+                fingerprint: Some(&fp3),
+                markdown: "## A\n\nthree",
+                title: Some("T"),
+                complete: true,
+                is_probe: false,
+                offset: 16000,
+            },
+            false,
+        );
+        assert_eq!(
+            chunk_res["content"][0]["text"].as_str().unwrap(),
+            "continuation chunk"
+        );
     }
 
     #[tokio::test]
@@ -4915,6 +5066,21 @@ mod link_mode_tests {
         assert_eq!(link_mode(&json!({"links": "handles"})), LinkMode::Handles);
         assert_eq!(link_mode(&json!({"links": "urls"})), LinkMode::Urls);
         assert_eq!(link_mode(&json!({"links": "nonsense"})), LinkMode::Off);
+    }
+
+    #[test]
+    fn a_quoted_boolean_means_the_boolean_and_a_bad_value_is_told_the_names() {
+        let tool = crate::spec::by_cli_cmd("fetch").unwrap();
+        let read = |links: &str| {
+            let args = json!({"url": "https://e.test/", "links": links});
+            crate::spec::check_args(tool, &args).map(|()| link_mode(&args))
+        };
+        assert_eq!(read("true"), Ok(LinkMode::Urls));
+        assert_eq!(read("false"), Ok(LinkMode::Off));
+        assert_eq!(
+            read("yes"),
+            Err(r#"links must be one of true, false, "urls", "handles"; got "yes""#.into())
+        );
     }
 }
 
@@ -5796,5 +5962,50 @@ mod rules_tests {
             targets.iter().all(|t| !t.contains("www.reddit.com")),
             "nothing reaches the denied host: {targets:?}"
         );
+    }
+
+    #[test]
+    fn strip_metric_tables_drops_waf_quota_dumps_but_keeps_docs_parameter_tables() {
+        let docs_page = "\
+# PostgreSQL Configuration
+
+Tune memory and connection limits for production workloads carefully.
+
+| Parameter | Default |
+| --- | --- |
+| max_connections | 100 |
+| shared_buffers | 128MB |
+| work_mem | 4MB |
+
+| max_retries | Sets the maximum number of retry attempts before failing the call. |
+| connect_timeout | Sets the TCP handshake timeout in seconds for upstream dials. |
+| read_timeout | Sets the socket read timeout in seconds for response bodies. |";
+        let kept = strip_metric_tables(docs_page);
+        assert!(kept.contains("max_connections"), "{kept}");
+        assert!(kept.contains("max_retries"), "{kept}");
+        assert!(!crate::extract::metric_table(docs_page));
+
+        // Real WAF/telemetry key/value dump alongside prose is stripped, and a
+        // standalone GraphQL/WAF identifier table is classified as metric_table.
+        let with_waf_dump = "\
+# Article Title
+
+Real editorial prose explaining the release changes in full detail across several clear sentences so this document is undeniably content.
+
+| user_id | 85bc5744-77f3-d04f-2ed3-54edabbc644f |
+| quota_rate | 1 |
+| refresh_after | 86400 |
+| updated_at | 1793675972000 |";
+        let stripped = strip_metric_tables(with_waf_dump);
+        assert!(stripped.contains("Real editorial prose"), "{stripped}");
+        assert!(!stripped.contains("quota_rate"), "{stripped}");
+
+        let id_dump = "\
+## Something went wrong
+| __typename | Tweet |
+| rest_id | 1617979122625712128 |
+| __isTweetResult | Tweet |
+| id | VhdlZXQ6MTYx |";
+        assert!(crate::extract::metric_table(id_dump));
     }
 }
