@@ -12,6 +12,7 @@
 mod amount;
 pub mod blocks;
 pub mod charset;
+mod embedded;
 pub mod fallback;
 pub mod feed;
 pub mod focus;
@@ -20,6 +21,7 @@ pub mod inline;
 pub mod jsdata;
 pub mod junk;
 pub mod language;
+pub(crate) mod listings;
 pub mod math;
 pub mod metadata;
 pub mod nesting;
@@ -190,6 +192,20 @@ pub struct Extracted {
 }
 
 impl Extracted {
+    /// A list that is still loading cannot supply a complete snapshot.
+    pub(crate) fn list_incomplete(&self) -> bool {
+        self.partial.as_ref().is_some_and(|p| {
+            matches!(
+                p.reason.as_ref(),
+                listings::EMPTY_REASON | listings::LIST_REASON
+            )
+        })
+    }
+
+    pub(crate) fn missing_list(&self) -> bool {
+        self.thin && self.list_incomplete()
+    }
+
     /// Full reads include PDF diagnostics. Only document text can supply
     /// headings, passages or phrase matches.
     pub(crate) fn view_source(&self, view: &view::View) -> &str {
@@ -637,7 +653,7 @@ pub fn extract(
     // to_lowercase() allocation just to count three markers.
     let has_skeletons = count_ascii_ci(&html_text, "aria-busy=\"true\"", 3) >= 3;
 
-    let roots: Vec<scraper::ElementRef<'_>> = score::find_main(&doc).into_iter().collect();
+    let mut roots: Vec<scraper::ElementRef<'_>> = score::find_main(&doc).into_iter().collect();
 
     // Segment into typed blocks.
     let mut all_blocks = Vec::new();
@@ -658,6 +674,31 @@ pub fn extract(
         }
     }
 
+    // A dense filter sidebar can outscore the results. Only replace it
+    // with a positively identified grid, before computing views and hashes.
+    let body_text = |blocks: &[blocks::Block]| {
+        let mut text = meta.description.clone().unwrap_or_default();
+        for block in blocks {
+            text.push(' ');
+            text.push_str(&block.body_text());
+        }
+        text
+    };
+    let mut shown = body_text(&all_blocks);
+    if !noscript_only
+        && page.verdict.is_content()
+        && let Some(grid) = listings::result_root(&doc, url, &shown)
+        && roots.first() != Some(&grid)
+    {
+        let mut cards = Vec::new();
+        blocks::segment(grid, &base, opts, &mut cards);
+        if !cards.is_empty() {
+            roots = vec![grid];
+            all_blocks = cards;
+            shown = body_text(&all_blocks);
+        }
+    }
+
     let neutral_identity = if opts.include_links {
         let neutral = ExtractOptions::default();
         let mut neutral_blocks = Vec::new();
@@ -674,7 +715,28 @@ pub fn extract(
         None
     };
 
-    let extracted = downstream(
+    if let Some(neutral) = &neutral_identity {
+        shown = neutral.clone();
+    }
+    // Judge the final source before any focus or pagination. Empty slots
+    // and filters alone are a shell, even if they carry a lot of text.
+    let check = |result: &mut Extracted, text: &str| {
+        if result.thin {
+            return;
+        }
+        result.partial = listings::unread_list(&doc, url, text, &html_text)
+            .or_else(|| embedded::unread_prose(&doc, &meta, url, text));
+        if result
+            .partial
+            .as_ref()
+            .is_some_and(|p| p.reason == listings::EMPTY_REASON)
+        {
+            result.thin = true;
+            result.page = Some(crate::detect::substance::Verdict::Shell);
+        }
+    };
+
+    let mut extracted = downstream(
         &meta,
         all_blocks,
         raw_len,
@@ -723,6 +785,12 @@ pub fn extract(
         // a WAF quota/config blob mined out of a page is not the page.
         js.thin = !verdict.is_content() || metric_table(&js.markdown);
         js.page = Some(verdict);
+        // The rescue can recover a summary and leave the article behind.
+        if !js.thin
+            && let Some(whole) = jsdata::extract(&html_text, url, &ExtractOptions::default())
+        {
+            check(&mut js, &whole.markdown);
+        }
         return Ok(js);
     }
 
@@ -753,8 +821,17 @@ pub fn extract(
         // The fallback reads the same document: its verdict holds.
         fb.thin = !page.verdict.is_content();
         fb.page = Some(page.verdict);
+        // Its text is not the blocks' text, and `fb` may hold one page of it.
+        let whole = ExtractOptions::default();
+        if !fb.thin
+            && let Some(whole) =
+                fallback::text_from_root(&doc, root, &meta, url, &whole, usize::MAX)
+        {
+            check(&mut fb, &whole.markdown);
+        }
         return Ok(fb);
     }
+    check(&mut extracted, &shown);
     Ok(extracted)
 }
 

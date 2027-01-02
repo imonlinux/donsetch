@@ -6,9 +6,9 @@ Run `donsetch tools` for live MCP JSON schemas or `donsetch <command> --help` fo
 
 ## Fetch
 
-Use a public URL without a username or password. Since 3.2.4, fetch rejects credentials in the URL before it contacts the site. HTTP Basic Auth is unsupported, including with `tier2="force"`. Use a separate authenticated browser such as Bladebro for protected sites. Keep credentials out of prompts, shell history and shared logs.
+Fetch rejects URLs containing credentials before connecting. HTTP Basic Auth is unsupported even with `tier2="force"`. Use a separate authenticated browser such as Bladebro for protected sites. Keep credentials out of prompts, shell history and shared logs.
 
-The old `tier` argument is rejected. Omit it for automatic browser fallback. Use `mode` on crawl only. If a full page is cut off, `next_action` shows how to continue at `next_offset` or request a smaller view. For links, pass `links="handles"` and reuse the returned handles in the same MCP session.
+Fetch rejects the old `tier` argument. Omit it for automatic browser fallback. Only crawl accepts `mode`. For truncated reads, follow `next_action` to resume at `next_offset` or request a smaller view.
 
 ```bash
 donsetch fetch https://example.com
@@ -20,7 +20,7 @@ donsetch fetch https://example.com/pricing --must-contain "free tier" --must-con
 
 Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, plain text, and site adapters (Reddit, GitHub, Stack Exchange, YouTube, Wikipedia, docs, package registries — marked `via=adapter:…`).
 
-The text searched by `must_contain` and `focus` includes visible article notes, warnings, forum posts and thread titles. A cookie panel alone cannot confirm what a page says, even with `tier2="force"`. Check `content_ok` before treating a missing phrase as evidence.
+`must_contain` and `focus` include visible article notes, warnings, forum posts and thread titles. A cookie panel alone cannot confirm page content, even with `tier2="force"`. Check `content_ok` before interpreting a missing phrase.
 
 | MCP argument | CLI flag | Behavior |
 |---|---|---|
@@ -31,7 +31,7 @@ The text searched by `must_contain` and `focus` includes visible article notes, 
 | `section` | `--section` | Read one `sN` ID or heading title (including subsections); combinable with `must_contain` or `focus` |
 | `max_chars` | `--max-chars` | Output cap: default 16,000 single URL / 48,000 batch total |
 | `offset` | `--offset` | Resume from returned `next_offset` (character offset in rendered Markdown; keep the same view) |
-| `links` | `--links` / `--links=handles` | `urls` (`true`) keeps full URLs; `handles` emits session-local `L-` handles; default keeps anchor text only |
+| `links` | `--links` / `--links=handles` | `urls` (`true`) keeps full URLs. `handles` returns session-local `L-` handles. `false` (default) keeps anchor text only. MCP also accepts `"true"` and `"false"`. |
 | `since_last` | `--since-last` | Compare heading names, levels, order and section text against the last read. Without a full saved baseline, a changed page comes back in place of a diff. |
 | `image_text` | `--image-text` | OCR up to 4 content images (`ocr` build required) |
 | `transcript` | `--transcript` / `--transcript=<lang>` | YouTube videos: fetch and append timestamped transcript (`true` for default/English, or BCP-47 code like `es`); off by default to save tokens, searchable by `focus`, `must_contain`, and `section` |
@@ -51,6 +51,9 @@ The text searched by `must_contain` and `focus` includes visible article notes, 
 - **PDF lists** keep printed markers such as `2. text` and `- (b) text`. Checkboxes and radio buttons show the option, field name and selection state when available.
 - **HTML lists** honor `start`, `reversed`, `type` and item `value`. Nested lists count independently.
 - **Phrase checks** keep small rates such as `$0.00000012` distinct from zero. A missing phrase on a partial read remains `unverified`, including through an optional provider.
+- **Partial HTML reads** keep the text and report `content_complete: false` and `partial_reason`. This includes short summaries that omit substantial embedded article or product text.
+- **Unfinished lists** can leave empty slots or publish more matching entries than the page shows. Check `items_found` and, when known, `items_total`. An offset continues only the text already loaded. If every item matters, open the page in Bladebro or another agent browser and scroll. Lists that leave no clues can go undetected.
+- **Missing results** return `content.incomplete` when only loading rows or search filters are readable after recovery. A store explicitly reporting zero matches is a valid answer.
 - **Change reports** use complete saved text up to 64 KiB per page. Larger pages keep a fingerprint for detecting unchanged reads.
 - **Partial PDFs** report readable pages in `items_found` and the document total in `items_total`. The reader skips pages over 1,048,576 characters and continues with later pages. Skipped pages, the page cap, load failures and scans without recovered text all make a missing phrase `unverified`.
 - **Failed PDFs** return `ok: false` for that URL. A file above the size limit returns `content.oversize`. Encrypted, corrupt or mislabeled PDFs return `content.extract`. Check `next_action` before retrying.
@@ -76,7 +79,7 @@ The text searched by `must_contain` and `focus` includes visible article notes, 
   - A request that another call or process saves for the URL during the read is reported as `saved` too.
 
   To clear saved requests without loading a page, use `donsetch browser reset <host> --contracts` or `donsetch settings browser`.
-- **Two transports, one contract:** the local engine answers by default. When it can only read a wall or an empty shell, tier 2 renders that one page in an owned Bladebro browser and judges the DOM exactly like a served document — a rendered challenge page is still a wall, and a rendered short page is content. `meta.transport` is how the content was obtained (`local`, `replay` for a saved API request sent without loading the page, `browser:laneN`, `browser:cache`), `meta.rendered`/`meta.rendered_age_ms` mark a rendered snapshot and its age, and `_meta` carries every escalation step (`tier2 skip|first|render|judge|harvest`). What a render proves is kept only where a local read proves it again — the browser's cookie jar (proven by a request that comes back as anything but a challenge) and the page's own request contract (proven by the replay that, on every use, re-checks its shape and that it is not a menu with the page itself among its entries); `donsetch browser status` shows each host's rung and how often it held, and `donsetch browser harvest off` (`[browser] harvest = "off"`) disables that capture for fastest single-page renders at the cost of repeating browser renders on sibling pages. `donsetch browser off` (or `[browser] tier = "off"`) keeps the local engine as the whole system; releases bundle Bladebro. For source installs, see [browser setup](setup.md#browser-for-screenshots).
+- **Browser fallback** renders a blocked or empty page in Bladebro and checks it like any other read. See `meta.transport` (`local`, `replay`, `browser:laneN` or `browser:cache`), `rendered` and `rendered_age_ms`. The steps appear in `_meta`. [Browser policy](architecture.md#tier-2-one-owned-browser-that-renders) covers list recovery, snapshots and verified reuse. Run `donsetch browser status` to inspect hosts, `donsetch browser harvest off` to skip capture or `donsetch browser off` to disable rendering. [Browser setup](setup.md#browser-for-screenshots).
 
 ## Search
 
@@ -202,7 +205,7 @@ Launches an [installed Chromium-family browser](setup.md#browser-for-screenshots
 
 ## Result contract
 
-Default MCP responses lead with `[meta] {JSON}` followed by Markdown (`--json` prints the full envelope on CLI; `-q` silences stderr stats). Classified failures return normal tool results with `ok: false`; protocol errors stay JSON-RPC errors.
+MCP returns `[meta] {JSON}` then Markdown by default. CLI `--json` prints the full envelope and `-q` silences stderr stats. Classified failures return `ok: false`. Protocol errors remain JSON-RPC errors. Parameter errors list accepted names, choices, types or size limits.
 
 | Field | Meaning |
 |---|---|

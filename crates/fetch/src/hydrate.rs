@@ -798,10 +798,9 @@ pub struct InlineMaterialized {
 pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMaterialized> {
     static SEL_TITLE: std::sync::LazyLock<Selector> =
         std::sync::LazyLock::new(|| Selector::parse("title").expect("title selector"));
-    static SEL_DATA_PAGE: std::sync::LazyLock<Selector> =
-        std::sync::LazyLock::new(|| Selector::parse("[data-page]").expect("data-page selector"));
-    static SEL_DATA_PROPS: std::sync::LazyLock<Selector> =
-        std::sync::LazyLock::new(|| Selector::parse("[data-props]").expect("data-props selector"));
+    static SEL_STREAMED: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+        Selector::parse(r#"div[hidden][id^="S:"]"#).expect("streamed selector")
+    });
 
     let doc = Html::parse_document(html);
     let page_title = doc
@@ -809,6 +808,39 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
         .next()
         .map(|n| n.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
+
+    let mut best: Option<(usize, InlineMaterialized)> = None;
+    for (source_name, value) in inline_states(&doc, false) {
+        if let Some((score, built)) =
+            render_inline_candidate(&source_name, &value, &page_title, page_url)
+        {
+            if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
+                best = Some((score, built));
+            }
+        }
+    }
+    // React streams a page's content in hidden `S:` segments that its script
+    // moves into place: when they hold more than the state, they are the page.
+    let mut streamed = ShellAssessment::default();
+    for segment in doc.select(&SEL_STREAMED) {
+        walk_body(*segment, false, &mut streamed);
+    }
+    let streamed = streamed.main_text_chars;
+    // A materialized state is only a page when it reads like one: a metrics or
+    // config blob (a WAF quota reply in TikTok's universal data) is not the
+    // document, and materializing it hides the real page behind a table.
+    best.filter(|(_, materialized)| inline_document_has_substance(&materialized.html))
+        .map(|(_, materialized)| materialized)
+        .filter(|m| streamed == 0 || streamed <= content_text_chars(&Html::parse_document(&m.html)))
+}
+
+/// The JSON a page's scripts start from, with the name of each source.
+/// `all` also reads JSON-LD and `var`, `let` and `const` declarations.
+pub fn inline_states(doc: &Html, all: bool) -> Vec<(String, Value)> {
+    static SEL_DATA_PAGE: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("[data-page]").expect("data-page selector"));
+    static SEL_DATA_PROPS: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("[data-props]").expect("data-props selector"));
 
     let mut candidates: Vec<(String, Value)> = Vec::new();
 
@@ -839,7 +871,8 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        if ty == "application/ld+json" || ty == "importmap" {
+        let linked_data = ty == "application/ld+json";
+        if (linked_data && !all) || ty == "importmap" {
             continue;
         }
         let raw: String = script.text().collect();
@@ -847,7 +880,7 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
         if trimmed.len() < 120 || trimmed.len() > 8 * 1024 * 1024 {
             continue;
         }
-        if ty == "application/json" {
+        if linked_data || ty == "application/json" {
             let label = script
                 .value()
                 .attr("id")
@@ -859,23 +892,11 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
             continue;
         }
         scan_global_json_assignments(trimmed, &mut candidates);
-    }
-
-    let mut best: Option<(usize, InlineMaterialized)> = None;
-    for (source_name, value) in candidates {
-        if let Some((score, built)) =
-            render_inline_candidate(&source_name, &value, &page_title, page_url)
-        {
-            if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
-                best = Some((score, built));
-            }
+        if all {
+            scan_json_assignments(trimmed, &["var ", "let ", "const "], &mut candidates);
         }
     }
-    // A materialized state is only a page when it reads like one: a metrics or
-    // config blob (a WAF quota reply in TikTok's universal data) is not the
-    // document, and materializing it hides the real page behind a table.
-    best.filter(|(_, materialized)| inline_document_has_substance(&materialized.html))
-        .map(|(_, materialized)| materialized)
+    candidates
 }
 
 /// Whether a materialized document carries prose a reader came for. A sentence
@@ -909,9 +930,17 @@ fn inline_document_has_substance(html: &str) -> bool {
 /// Scan inline JS for `window.X = {...}`, `globalThis.X = {...}`, `self.X = {...}`,
 /// or `JSON.parse("...")` assignments, balancing JSON braces/brackets accurately.
 fn scan_global_json_assignments(script: &str, out: &mut Vec<(String, Value)>) {
+    scan_json_assignments(script, &["window.", "globalThis.", "self."], out);
+}
+
+fn scan_json_assignments(script: &str, prefixes: &[&str], out: &mut Vec<(String, Value)>) {
+    // A value that never closes is read to the end of the script. A page that
+    // repeats one would read the rest once per marker, so the total is capped
+    // far above what a real page needs.
+    let mut budget = script.len().saturating_mul(16);
     let base_ptr = script.as_ptr() as usize;
     let offset_of = |sub: &str| -> usize { sub.as_ptr() as usize - base_ptr };
-    for prefix in ["window.", "globalThis.", "self."] {
+    for prefix in prefixes {
         let mut cursor = 0usize;
         while cursor < script.len() {
             let Some(rel) = script[cursor..].find(prefix) else {
@@ -963,6 +992,10 @@ fn scan_global_json_assignments(script: &str, out: &mut Vec<(String, Value)>) {
                     }
                     cursor = (offset_of(rhs) + slice.len()).min(script.len());
                     continue;
+                }
+                budget = budget.saturating_sub(rhs.len());
+                if budget == 0 {
+                    return;
                 }
             }
             cursor = start + ident_len;
@@ -1651,7 +1684,7 @@ fn scalar_str(v: &Value) -> Option<String> {
     }
 }
 
-fn strip_tags(s: &str) -> String {
+pub fn strip_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
     for ch in s.chars() {
@@ -1766,6 +1799,52 @@ mod tests {
     }
 
     #[test]
+    fn inline_settings_never_replace_a_streamed_document() {
+        // lesswrong.com: the site's settings beside an article still in its
+        // hidden segment.
+        let page = |body: &str| {
+            format!(
+                r#"<html><head><title>A post</title></head><body>
+                <script>window.publicInstanceSettings = {{"LessWrong":{{"title":"LessWrong","homepagePosts":{{"feeds":[
+                    {{"name":"frontpage","label":"Frontpage Posts","description":"The best posts, as voted by readers."}},
+                    {{"name":"curated","label":"Curated Posts","description":"Posts selected by the moderation team."}},
+                    {{"name":"community","label":"Community Posts","description":"Recent posts from all readers."}}
+                ]}}}}}};</script>{body}</body></html>"#
+            )
+        };
+        let url = "https://www.lesswrong.com/posts/1/a-post";
+        let segment =
+            |text: &str| format!(r#"<div hidden id="S:0"><article>{text}</article></div>"#);
+        let article = segment(&"We asked agents to review every file. ".repeat(12));
+        assert!(materialize_inline_state(&page(&article), url).is_none());
+        // A segment with less than the state does not replace it.
+        for small in ["", "Terms and privacy"] {
+            assert!(materialize_inline_state(&page(&segment(small)), url).is_some());
+        }
+    }
+
+    #[test]
+    fn an_inline_article_survives_a_longer_streamed_menu() {
+        let prose = "The committee reviewed every measurement twice. ".repeat(8);
+        let links = r#"<a href="/topic">Another section of the site</a> "#.repeat(40);
+        let page = |streamed: &str| {
+            format!(
+                r#"<html><head><title>A report</title></head><body>
+                <script>window.__INITIAL_STATE__ = {{"article":{{"title":"A report","body":"{prose}"}}}};</script>
+                <div hidden id="S:0">{streamed}</div></body></html>"#
+            )
+        };
+        let url = "https://news.test/a-report";
+        for chrome in ["nav", "footer"] {
+            let menu = format!("<{chrome}>{links}</{chrome}>");
+            let kept = materialize_inline_state(&page(&menu), url).expect(chrome);
+            assert!(kept.html.contains(prose.trim()), "{}", kept.html);
+        }
+        // The same text outside a menu is content, and there is more of it.
+        assert!(materialize_inline_state(&page(&links), url).is_none());
+    }
+
+    #[test]
     fn tailwind_sidebar_grid_wrapper_around_main_does_not_false_trigger_shell() {
         let html = format!(
             r#"<html><head><script type="module" src="/app.js"></script></head><body>
@@ -1808,6 +1887,15 @@ mod tests {
         ] {
             scan_global_json_assignments(script, &mut out);
         }
+    }
+
+    #[test]
+    fn values_that_never_close_do_not_rescan_the_script_for_each_marker() {
+        let mut out = Vec::new();
+        let state = format!(r#"var state = {{"text": "{}"}}; "#, "x".repeat(120));
+        let script = state + &r#"var a = {"k": "#.repeat(100_000);
+        scan_json_assignments(&script, &["var "], &mut out);
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

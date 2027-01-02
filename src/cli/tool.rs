@@ -591,9 +591,12 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
                 && off > 0
             {
                 parts.push(format!("next_offset {off}"));
-                if let Some(action) = sc.get("next_action").and_then(Value::as_str) {
-                    parts.push(action.to_owned());
-                }
+            }
+            if let Some(reason) = sc.get("partial_reason").and_then(Value::as_str) {
+                parts.push(reason.to_owned());
+            }
+            if let Some(action) = sc.get("next_action").and_then(Value::as_str) {
+                parts.push(action.to_owned());
             }
             // The outcome for the saved contract after `--replay-contract off`.
             // "used" marks a replay, for which the line has `fetch: replay`.
@@ -610,7 +613,12 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
                     parts.join(" · ")
                 );
             }
-            format!("[{cmd}] ok · {}", parts.join(" · "))
+            let status = if sc["partial"] == true {
+                "partial"
+            } else {
+                "ok"
+            };
+            format!("[{cmd}] {status} · {}", parts.join(" · "))
         }
         "search" => {
             let n = sc
@@ -967,7 +975,7 @@ pub fn print_top_help() {
         ),
         (
             "browser",
-            "Browser fallback (manage, status, on, off, harvest, install, warm, reset). See browser --help for BLADE_CHROME_FLAGS.",
+            "Browser fallback (manage, status, on, off, harvest, install, warm, reset). New installs work without restarting MCP. See browser --help for BLADE_CHROME_FLAGS.",
         ),
         (
             "stop",

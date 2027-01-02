@@ -1,12 +1,25 @@
 # Changelog
 
-## [Unreleased]
+## [5.9.3] - 2026-12-31
 
 ### Fixed
 
-- `web_fetch` now accepts `"true"` and `"false"` for `links` from MCP clients that send booleans as strings (#549, thanks to Marco Giamberduca, @MarcoG57).
-- Fixed a case where `web_fetch` treated a tracking iframe inside `<noscript>` as page text and marked Gemini API docs as complete. Browser fallback can now retrieve the missing documentation (#550, thanks to Marco Giamberduca, @MarcoG57).
-- MCP tools now list accepted parameter names when a call uses an unknown name and show the expected type or size limit when a value is invalid (#551, thanks to Marco Giamberduca, @MarcoG57).
+- Fetch marks unfinished lists as partial and suggests an interactive browser when every item matters. Bladebro can try one taller view without scrolling (#555).
+- Fetch waits for loading results and recovers product cards when filters dominate the page. Unreadable results return an error instead of a successful empty list (#556).
+- Running MCP servers detect a newly installed Bladebro on the next browser read (#557).
+- Redirects preserve secure cookie protections across changes of protocol.
+
+## [5.9.2] - 2026-12-30
+
+### Fixed
+
+- `web_fetch` accepts quoted booleans (`"true"`, `"false"`) for `links` (#549).
+- Tracking frames inside `<noscript>` no longer prevent browser fallback on Gemini API docs (#550).
+- MCP errors list accepted parameter names or the expected type, choices or size limit (#551).
+- `web_fetch` returns posts on LessWrong and Alignment Forum instead of site settings (#552).
+- `web_fetch` flags partial reads when embedded data contains substantially more of the same article or product description. Extracted text stays intact and missing phrases remain `unverified` (#553, #554).
+
+Thanks to Marco Giamberduca (@MarcoG57) for all five fixes.
 
 ## [5.9.1] - 2026-12-29
 

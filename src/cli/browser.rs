@@ -149,7 +149,7 @@ pub fn help() {
         "                      from renders (off = ~0.7-2.4s faster renders matching raw\n",
         "                      Bladebro speed; on = later pages drop to sub-second plain HTTP)\n",
         "  install [--force]   download & SHA-256-verify the native Bladebro companion binary\n",
-        "                      (bundled in releases, or install the pinned build explicitly)\n",
+        "                      Running servers pick it up on the next browser read.\n",
         "  warm                start one lane now, so the next escalation is milliseconds, not seconds\n",
         "  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n",
         "                      cookies/contracts (or pass a host to reset only that host;\n",
@@ -171,10 +171,9 @@ pub fn help() {
         "  donsetch browser reset www.reddit.com --contracts     # drop stale replay contracts, keep cookies\n",
         "  donsetch browser reset www.reddit.com --keep-cookies  # reset host state, keep cookies\n",
         "  donsetch browser reset www.reddit.com --yes           # scriptable full host reset (no prompt)\n\n",
-        "The browser navigates and reads: donsetch never clicks, types, injects a solver\n",
-        "or signs in, and a rendered challenge page is still reported as a wall. The lane\n",
-        "is a real browser with its own stealth, so a check it clears by itself is its\n",
-        "own work — inherited here, not implemented here.\n"
+        "A list that loads in stages may get one taller view of the same page.\n",
+        "DonSeTch never scrolls, clicks, types, solves challenges or signs in.\n",
+        "Any check still on screen is reported as a wall.\n"
     ));
 }
 
@@ -315,7 +314,7 @@ async fn install(force: bool) {
                     path.display()
                 ),
             );
-            cli::print_kv("tier 2", "ready (bundled stealth browser active)");
+            cli::print_kv("tier 2", "available on the next browser read when enabled");
         }
         Ok(browser::install::InstallOutcome::AlreadyInstalled { path }) => {
             cli::check_pass(
